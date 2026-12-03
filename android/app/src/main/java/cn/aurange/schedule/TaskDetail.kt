@@ -42,7 +42,7 @@ import java.time.format.DateTimeFormatter
                 Text(task.template.title, style = MaterialTheme.typography.headlineMedium)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppIcon(Glyph.Calendar, modifier = Modifier.size(15.dp), tint = Blue)
-                    val label = if (task.template.day == "all" && task.phase.type != "tracking") "全周 / 日常" else task.date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA))
+                    val label = if (task.template.day == "all" && task.phase.type != "tracking" && task.template.daysBeforeOpen == null) "全周 / 日常" else task.date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA))
                     Text(label + if (task.template.time.isNotEmpty()) " · ${task.template.time}" else "", fontSize = 12.sp, color = Muted)
                 }
                 if (task.template.description.isNotEmpty()) WhiteCard {

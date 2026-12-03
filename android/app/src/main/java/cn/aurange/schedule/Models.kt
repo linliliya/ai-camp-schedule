@@ -10,7 +10,8 @@ data class Camp(val id: String, val term: Int, val openDate: LocalDate, val skip
 data class TaskTemplate(
     val day: String, val title: String, val description: String = "", val time: String = "",
     val links: List<String> = emptyList(), val follow: Boolean = false, val notW1: Boolean = false,
-    val originalTitle: String? = null, val originalDay: String? = null, val originalWeek: String? = null, val afterDays: Long = 0, val afterMonths: Long = 0
+    val originalTitle: String? = null, val originalDay: String? = null, val originalWeek: String? = null, val afterDays: Long = 0, val afterMonths: Long = 0,
+    val daysBeforeOpen: Long? = null, val untilOpen: Boolean = false
 )
 data class DocumentLink(val text: String, val url: String)
 data class SopData(

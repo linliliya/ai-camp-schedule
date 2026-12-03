@@ -15,8 +15,8 @@ android {
         applicationId 'cn.aurange.schedule'
         minSdk 26
         targetSdk 35
-        versionCode 21
-        versionName '1.10.0'
+        versionCode 24
+        versionName '1.11.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
@@ -42,6 +42,7 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = '17' }
+    sourceSets.main.assets.srcDir rootProject.file('../.prompt-library/assets')
     buildFeatures { compose true; buildConfig true }
     bundle { language { enableSplit = false } }
     testOptions { unitTests.all {

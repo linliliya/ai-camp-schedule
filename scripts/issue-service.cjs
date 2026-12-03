@@ -6,7 +6,9 @@ const {randomBytes,timingSafeEqual}=require('node:crypto');
 const {GitHubClient,Journal,Problem}=require('./github-issue.cjs');
 const ROOT=path.resolve(__dirname,'..');
 const ALLOWED=new Set(['index.html','issue-intake.html','issue-intake.css','issue-intake.js','issue-notebook.js','issue-rich-store.js','data.js','config.js','cloud.js','task-scripts-data.js','task-scripts.js','assets/issue-editor.js','assets/issue-editor.js.LICENSE.txt']);
-const TYPES={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'};
+ALLOWED.add('prompt-library.js');
+ALLOWED.add('.prompt-library/assets/prompt-library.json');
+const TYPES={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json; charset=utf-8','.woff2':'font/woff2','.svg':'image/svg+xml','.txt':'text/plain; charset=utf-8'};
 async function jsonBody(req){
   if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw new Problem('请使用 JSON 提交。',415);
   const chunks=[];let size=0;

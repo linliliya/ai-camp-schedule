@@ -41,7 +41,8 @@ class ScheduleEngine(val sop: SopData) {
     }
 
     fun tasks(camp: Camp, phase: Phase): List<TaskOccurrence> = templates(phase).map { task ->
-        val date = if (task.day == "all") phase.start else phase.start.plusDays(((task.day.toInt() + 6) % 7).toLong())
+        val date = task.daysBeforeOpen?.let(camp.openDate::minusDays)
+            ?: if (task.day == "all") phase.start else phase.start.plusDays(((task.day.toInt() + 6) % 7).toLong())
         val key = "${task.originalWeek ?: phase.key}|${task.originalDay ?: task.day}|${task.originalTitle ?: task.title}"
         TaskOccurrence(camp, phase, task, date, key)
     }
@@ -62,7 +63,7 @@ class ScheduleEngine(val sop: SopData) {
 
     fun today(snapshot: Snapshot, date: LocalDate): List<TaskOccurrence> {
         return allTasks(snapshot).filter { task ->
-            if (task.template.follow) !task.date.isAfter(date) && !complete(snapshot, task)
+            if (task.template.follow) !task.date.isAfter(date) && (!task.template.untilOpen || date < task.camp.openDate) && !complete(snapshot, task)
             else !date.isBefore(task.phase.start) && !date.isAfter(task.phase.end) &&
                 (task.template.day == "all" || task.date == date || (task.date < date && !complete(snapshot, task)))
         }.distinctBy { it.id }.sortedWith(compareBy<TaskOccurrence>(

@@ -106,10 +106,10 @@ test('graduation extends to week thirteen with a flexible ceremony time and pres
   const course=weeks.find(week=>week.n===12),closing=weeks.find(week=>week.n===13);
   assert.equal(w.fmtS(course.mon),'4/8');assert.equal(w.fmtS(closing.mon),'4/15');
   const tasks=week=>w.weekTasks(week);
-  assert.ok(tasks(course).some(t=>t.t==='发布课程及打卡等更新提醒'));
+  assert.ok(tasks(course).some(t=>t.id==='发布课程及打卡等更新提醒'));
   assert.ok(tasks(closing).some(t=>t.t==='群内发布成果调研问卷，收集成果与反馈'));
   assert.ok(tasks(course).some(t=>t.t==='发送毕业作品提交与展示意愿问卷'));
-  assert.ok(!tasks(closing).some(t=>t.t==='发布课程及打卡等更新提醒'));
+  assert.ok(!tasks(closing).some(t=>t.id==='发布课程及打卡等更新提醒'));
   const deadline=tasks(closing).find(t=>t.t==='截止收集毕业作品与展示意愿');
   assert.equal(deadline.day,3);assert.equal(deadline.time,'23:59前');
   assert.equal(w.fmtS(w.addD(closing.mon,2)),'4/17');
@@ -332,20 +332,33 @@ test('today pointer stays on its calendar day across morning and evening',async(
  }finally{page.close();}
 });
 
-test('three per-camp preparation tasks persist from the preparation start until completed',async()=>{
+test('preparation follow-ups use their due dates, opening cutoffs and stable keys',async()=>{
  const backend=server(),camp=await createCamp(backend),page=await windowFor(backend);
  try{
   const w=page.w,weeks=w.campWeeks({term:1,openDate:'2030-01-06',skips:[]}),prep=weeks.find(week=>week.key==='prep');
   assert.ok(prep);showPhase(w,1,'prep');
   const titles=['新建本期入学档案问卷','建立本期小鹅通圈子与课程','建立本期群资料与云空间'];
-  assert.equal(w.document.querySelectorAll('#camp-1 .task').length,3);
+  assert.equal(w.document.querySelectorAll('#camp-1 .task').length,5);
   for(const title of titles)assert.match(w.document.querySelector('#camp-1').textContent,new RegExp(title));
   assert.equal(w.document.querySelectorAll('#camp-1 a[href*="/share/base/form/"]').length,0,'old enrollment forms are no longer presented as a shared entry');
   const today=date=>{
    const el=w.document.createElement('div');el.innerHTML=w.todaySection([{camp:{term:1},weeks,pos:w.campPos(weeks,date)}],date);return el;
   };
   assert.doesNotMatch(today(w.addD(prep.mon,-1)).textContent,/新建本期入学档案问卷/);
-  assert.equal(today(prep.mon).querySelectorAll('.followsec .task').length,3);
+  assert.equal(today(prep.mon).querySelectorAll('.followsec .task').length,4);
+  assert.match(today(prep.mon).textContent,/把开营前企微自动回复同步给同事/);
+  const privateNotice=w.weekTasks(prep).find(task=>task.daysBeforeOpen===7);
+  const due=w.taskDueDate(prep,privateNotice);
+  assert.equal(w.fmtS(due),'12/30');
+  assert.equal(w.taskKey(prep,privateNotice),'open|all|向已购学员发送开营安排与预习资料');
+  assert.doesNotMatch(today(w.addD(due,-1)).textContent,/建群前逐一私信学员/);
+  assert.match(today(due).textContent,/建群前逐一私信学员/);
+  assert.match(today(w.addD(due,6)).textContent,/建群前逐一私信学员/);
+  assert.doesNotMatch(today(prep.openDate).textContent,/建群前逐一私信学员|把开营前企微自动回复同步给同事/);
+  const week12=weeks.find(week=>week.n===12);
+  const prize=w.weekTasks(week12).find(task=>task.t.includes('Top 5 收集'));
+  assert.equal(prize.day,5);
+  assert.ok(w.taskDueDate(week12,prize)<weeks.find(week=>week.n===13).mon);
   showPhase(w,1,'open');
   assert.equal([...w.document.querySelectorAll('#camp-1 .task-t')].some(el=>titles.some(title=>el.textContent.includes(title))),false,'preparation tasks are not duplicated in opening week');
   showPhase(w,1,'week-1');
@@ -450,7 +463,10 @@ test('each camp can edit its exam week and keeps course notices and saved exam t
   const weeks=w.campWeeks(saved);
   const course=week=>{
    const phase=weeks.find(p=>p.n===week);
-   const task=w.weekTasks(phase).find(t=>t.t==='发布课程及打卡等更新提醒');
+   const task=w.weekTasks(phase).find(t=>t.id==='发布课程及打卡等更新提醒');
+   assert.equal(w.taskKey(phase,task),`week-${week}|1|发布课程及打卡等更新提醒`);
+   assert.match(task.t,/群发.*私信/);
+   assert.match(task.d,/本期学员群.*本期全体学员群发私信/);
    return w.scriptsForTask(phase,task)[0].id;
   };
   assert.deepEqual([1,3,5,6,7,8].map(course),['course-w2','course-w4','course-w6','course-exam','course-w7','course-w8']);

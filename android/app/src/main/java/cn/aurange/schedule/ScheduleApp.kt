@@ -39,6 +39,7 @@ import dev.chrisbanes.haze.haze
     val issueModel: IssueCaptureViewModel = viewModel()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var selectedTask by rememberSaveable { mutableStateOf<String?>(null) }
+    var showPrompts by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val savedScreens = rememberSaveableStateHolder()
     val engine = model.engine
@@ -49,6 +50,7 @@ import dev.chrisbanes.haze.haze
     }
     LaunchedEffect(route, state.loggedIn, state.snapshot.syncedAt) {
         if (route != null && state.loggedIn) {
+            showPrompts = false
             tab = 0
             if (route.isEmpty()) { selectedTask = null; onRouteHandled() }
             else if (tasks.containsKey(route)) { selectedTask = route; onRouteHandled() }
@@ -60,6 +62,7 @@ import dev.chrisbanes.haze.haze
     LaunchedEffect(state.loggedIn, state.demo) {
         if (!state.loggedIn && !state.demo) {
             selectedTask = null
+            showPrompts = false
             for (key in 0..1) savedScreens.removeState(key)
         }
     }
@@ -79,7 +82,7 @@ import dev.chrisbanes.haze.haze
                     if (page < 2 && !state.loggedIn && !state.demo) LoginScreen(state, model)
                     else savedScreens.SaveableStateProvider(page) {
                         when (page) {
-                            0 -> TodayScreen(state, engine, { selectedTask = it.id }, model::complete) {
+                            0 -> TodayScreen(state, engine, { selectedTask = it.id }, model::complete, onPrompts = { showPrompts = true }) {
                                 AppStatus(state, haze, model::refresh, model::signOut, Modifier, glass = false)
                             }
                             1 -> CampsScreen(state, engine, { selectedTask = it.id }, model::complete, model::saveCamp, model::refresh)
@@ -96,6 +99,7 @@ import dev.chrisbanes.haze.haze
             }
       }
     }
+    if (showPrompts && (state.loggedIn || state.demo)) PromptLibraryDialog { showPrompts = false }
     selectedTask?.let { id -> tasks[id]?.let { task -> TaskDetail(task, state, model, onDismiss = { selectedTask = null }, onNote = { text ->
         if (issueModel.noteFromTask(text)) { selectedTask = null; tab = 2; true } else false
     }) } }

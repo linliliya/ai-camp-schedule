@@ -24,7 +24,8 @@ import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun TodayScreen(state: AppState, engine: ScheduleEngine, onTask: (TaskOccurrence) -> Unit,
-                            onComplete: (TaskOccurrence) -> Unit, status: @Composable () -> Unit = {}) {
+                            onComplete: (TaskOccurrence) -> Unit, onPrompts: (() -> Unit)? = null,
+                            status: @Composable () -> Unit = {}) {
     var selectedDate by rememberSaveable(state.today.toString()) { mutableStateOf(state.today.toString()) }
     var showCalendar by remember { mutableStateOf(false) }
     var filterName by rememberSaveable { mutableStateOf(TaskFilter.ALL.name) }
@@ -53,9 +54,14 @@ import java.util.Locale
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(date.format(DateTimeFormatter.ofPattern("M月d日 · EEEE", Locale.CHINA)), color = Muted,
                         fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    if (date == state.today) Text("Today", fontFamily = EditorialFont,
+                    if (onPrompts != null) TextButton(onClick = onPrompts, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        AppIcon(Glyph.Book, tint = Blue, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("提示词库")
+                    }
+                    else if (date == state.today) Text("Today", fontFamily = EditorialFont,
                         fontSize = 19.sp, color = Blue, maxLines = 1)
-                    else TextButton(onClick = { selectedDate = state.today.toString() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("今天", fontSize = 12.sp) }
+                    if (date != state.today) TextButton(onClick = { selectedDate = state.today.toString() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("今天", fontSize = 12.sp) }
                     OutlinedIconButton(onClick = { showCalendar = true }, shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, Line)) {
                         AppIcon(Glyph.Calendar, "选择日期", tint = Ink)
                     }

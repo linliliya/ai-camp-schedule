@@ -76,6 +76,23 @@ begin
 end;
 $$;
 
+create table if not exists public.schedule_prompt_library (
+  program text primary key check (program = 'ai'),
+  prompts jsonb not null check (jsonb_typeof(prompts) = 'array')
+);
+alter table public.schedule_prompt_library enable row level security;
+revoke all on public.schedule_prompt_library from public, anon, authenticated;
+
+create or replace function public.read_schedule_prompt_library(p_program text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+begin
+  perform public.schedule_require_member(p_program);
+  return coalesce((select prompts from public.schedule_prompt_library where program = p_program), '[]'::jsonb);
+end;
+$$;
+revoke all on function public.read_schedule_prompt_library(text) from public, anon, authenticated;
+grant execute on function public.read_schedule_prompt_library(text) to authenticated;
+
 create or replace function public.save_schedule_camp(
   p_program text, p_id uuid, p_version integer, p_term integer, p_open_date date, p_skips integer[], p_exam_week integer)
 returns jsonb language plpgsql security definer set search_path = '' as $$

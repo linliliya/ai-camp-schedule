@@ -35,7 +35,7 @@ class TaskScripts(text: String) {
     init { require(json.getInt("schema") == 1) }
     fun forKey(key: String): List<TaskScript> = json.getJSONObject("mapping").optJSONArray(key)?.let { ids -> (0 until ids.length()).mapNotNull { scripts[ids.getString(it)] } }.orEmpty()
     fun forTask(task: TaskOccurrence): List<TaskScript> =
-        if (task.template.title == "发布课程及打卡等更新提醒") listOfNotNull(task.phase.courseScript?.let(scripts::get))
+        if ((task.template.originalTitle ?: task.template.title) == "发布课程及打卡等更新提醒") listOfNotNull(task.phase.courseScript?.let(scripts::get))
         else forKey(task.key)
 
     fun forCamp(task: TaskOccurrence, engine: ScheduleEngine): List<TaskScript> {

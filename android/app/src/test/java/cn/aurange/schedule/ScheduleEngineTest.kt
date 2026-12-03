@@ -48,6 +48,21 @@ class ScheduleEngineTest {
         val complete = snapshot.copy(tasks = follow.associate { it.id to TaskState(true, 1) })
         assertTrue(engine.today(complete, after).isEmpty())
     }
+
+    @Test fun openingNoticeUsesActualOpeningDateAndStopsAtOpening() {
+        for (c in listOf(camp(), camp("2026-10-21"))) {
+            val snapshot = Snapshot(listOf(c))
+            val prep = engine.tasks(c, engine.phases(c).first())
+            val notice = prep.single { it.key == "open|all|向已购学员发送开营安排与预习资料" }
+            val reply = prep.single { it.template.title == "把开营前企微自动回复同步给同事" }
+            val reminders = ReminderPlan(engine)
+            assertEquals(c.openDate.minusDays(7), notice.date)
+            assertFalse(notice in reminders.summaryTasks(snapshot, notice.date.minusDays(1)))
+            assertTrue(notice in reminders.summaryTasks(snapshot, notice.date))
+            assertTrue(reply in reminders.summaryTasks(snapshot, reply.date))
+            assertFalse(reminders.summaryTasks(snapshot, c.openDate).any { it == notice || it == reply })
+        }
+    }
     @Test fun overdueIsLimitedToCurrentWeekAndTaskIdsAreUnique() {
         val c = camp(); val snapshot = Snapshot(listOf(c))
         val date = LocalDate.parse("2026-11-05")

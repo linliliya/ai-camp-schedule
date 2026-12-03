@@ -16,7 +16,8 @@ object NativeJson {
                 ?: t.optionalString("link")?.let { listOf(it) }.orEmpty()
             TaskTemplate(t.get("day").toString(), t.getString("t"), t.optString("d"), t.optString("time"), links,
                 t.optBoolean("follow"), t.optBoolean("notW1"), t.optionalString("id"),
-                t.optionalString("idDay"), t.optionalString("idWeek"), t.optLong("afterDays"), t.optLong("afterMonths"))
+                t.optionalString("idDay"), t.optionalString("idWeek"), t.optLong("afterDays"), t.optLong("afterMonths"),
+                if (t.has("daysBeforeOpen")) t.getLong("daysBeforeOpen") else null, t.optBoolean("untilOpen"))
         }
         val linkJson = json.getJSONObject("links")
         val links = linkJson.keys().asSequence().associateWith { key ->

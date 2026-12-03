@@ -10,7 +10,7 @@ class TaskScriptsTest {
         val sop=NativeJson.sop(File(System.getProperty("schedule.assets"),"schedule.json").readText())
         val engine=ScheduleEngine(sop);val camp=Camp("test",1,java.time.LocalDate.of(2026,10,25),setOf(2,6))
         val phase=engine.phases(camp).first{it.key=="week-2"};val task=engine.tasks(camp,phase).first{it.template.title=="公布上周成长值榜单"}
-        val rows=catalog.forCamp(task,engine);assertEquals(48,rows.size)
+        val rows=catalog.forCamp(task,engine);assertEquals(52,rows.size)
         val closing=rows.first{it.id=="course-w12"}
         assertTrue(closing.contextLabel.contains("第12周"))
         assertTrue(closing.body.contains("第 13 周周三 23:59"))
@@ -44,7 +44,7 @@ class TaskScriptsTest {
             val task=engine.tasks(camp,phase).first { it.template.title=="公布上周成长值榜单" }
             catalog.forCamp(task,engine).associate { it.id to it.body }
         }
-        assertEquals(48,libraries.first().size)
+        assertEquals(52,libraries.first().size)
         assertEquals(libraries.first(),libraries.last())
     }
     @Test fun keysMatchAllTwelveCourseWeeksAndReferralsWithoutChangingOccurrences() {
@@ -54,8 +54,14 @@ class TaskScriptsTest {
             val c = Camp("test", 1, java.time.LocalDate.of(2026,10,25), setOf(6), examWeek = examWeek)
             val phases = engine.phases(c)
             val notices = phases.filter { it.week in 1..12 }.map { phase ->
-                val task = engine.tasks(c, phase).single { it.template.title == "发布课程及打卡等更新提醒" }
-                catalog.forTask(task).single().id
+                val task = engine.tasks(c, phase).single { it.template.originalTitle == "发布课程及打卡等更新提醒" }
+                assertEquals("${phase.key}|1|发布课程及打卡等更新提醒", task.key)
+                assertTrue(task.template.title.contains("同步私信学员"))
+                assertTrue(task.template.description.contains("本期全体学员群发私信"))
+                val script = catalog.forTask(task).single()
+                assertTrue(script.notes.any { it.contains("群发私信") })
+                assertFalse(script.body.contains("群发私信"))
+                script.id
             }
             assertEquals((1..12).map { week -> when {
                 week < examWeek -> "course-w${week + 1}"

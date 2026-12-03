@@ -227,18 +227,44 @@ button:disabled{opacity:.5;cursor:not-allowed}
 <style>.growth-picker{display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:14px;margin:12px 0}.growth-picker select{max-width:100%;padding:9px 12px;border:1px solid #d7dee8;border-radius:9px;background:#fff;color:#182230;font:inherit}.script-card[hidden]{display:none}</style>
 <style>.script-library-tools{display:grid;gap:10px;margin:14px 0}.script-library-tools input{font:inherit;padding:11px;border:1px solid #d7dee8;border-radius:9px;width:100%;background:#fff;color:#182230}</style>
 <style>.script-library-tools button[aria-pressed=true]{background:#eaf0fc;color:#3659b8;border-color:#aac0fb}</style>
+<style>
+.prompt-header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 0}
+.prompt-header h2{margin:0;flex:1;min-width:10em;overflow-wrap:anywhere}
+#prompt-library [hidden]{display:none}
+.prompt-list{list-style:none;margin:0;padding:0;border:1px solid #d7dee8;border-radius:12px;background:#fff;overflow:hidden}
+.prompt-list li+li{border-top:1px solid #e2e8f0}
+.prompt-list button{display:flex;align-items:center;gap:12px;width:100%;min-height:52px;color:#182230;background:transparent;border:0;text-align:left;padding:10px 14px;font:inherit;cursor:pointer}
+.prompt-list button:hover,.prompt-list button:focus-visible{background:#eaf0fc;outline-offset:-2px}
+.prompt-label{color:#475467;font-size:12px;flex-shrink:0}
+#prompt-body{background:#fff;border:1px solid #d7dee8;border-radius:12px;padding:16px;font-family:inherit}
+</style>
 </head>
 <body>
 <div id="root"></div>
 <div id="modal-root"></div>
 <dialog id="task-detail" class="task-detail-dialog" aria-labelledby="task-detail-title"><div id="task-detail-content"></div></dialog>
 <dialog id="task-scripts-menu" class="task-detail-dialog" aria-label="任务话术"><div id="task-scripts-content"></div></dialog>
+<dialog id="prompt-library" class="task-detail-dialog" aria-labelledby="prompt-library-title">
+  <div class="task-detail-top prompt-header">
+    <button id="prompt-back" class="btn ghost" type="button" hidden>返回列表</button>
+    <h2 id="prompt-library-title">提示词库</h2>
+    <button id="prompt-copy" class="btn primary" type="button" hidden>复制提示词</button>
+    <button id="prompt-close" class="btn ghost" type="button">关闭</button>
+  </div>
+  <div id="prompt-browse">
+    <div class="script-library-tools"><input id="prompt-search" type="search" aria-label="搜索提示词" placeholder="搜索课程主题、周次或正文"></div>
+    <ul id="prompt-results" class="prompt-list" hidden></ul>
+  </div>
+  <p id="prompt-feedback" role="status" class="script-note"></p>
+  <pre id="prompt-body" class="script-body" hidden></pre>
+</dialog>
 <div id="notice" role="status" aria-live="polite" onclick="this.textContent=''"></div>
 <script src="config.js"></script>
 <script src="cloud.js"></script>
 <script src="data.js"></script>
 <script src="task-scripts-data.js"></script>
 <script src="task-scripts.js"></script>
+<script src="prompt-library.js"></script>
 <script>
 // ── Date helpers ─────────────────────────────────────────────────────────────
 const DAY_MS = 86400000;
@@ -258,6 +284,10 @@ function esc(value){ return String(value == null ? '' : value).replace(/[&<>"']/
 function editable(){ return !!(cloud && cloud.state.phase === 'ready' && cloud.state.online && !cloud.state.busy); }
 function report(message){ const el=document.getElementById('notice'); el.textContent=message; }
 function writeError(error){ report(error && error.message || '操作没有完成，请刷新后核对。'); }
+function promptLibraryButton(){
+  if(window.SCHEDULE_CONFIG?.program!=='ai')return '';
+  return '<button class="btn ghost" type="button" onclick="PromptLibrary.open(cloud)">提示词库</button>';
+}
 function taskKey(w, task){ return `${task.idWeek || w.key}|${task.idDay ?? task.day}|${task.id || task.t}`; }
 function taskId(term, w, task){ const camp=camps.find(c => c.term===term); return `${camp ? camp.id : ''}|${taskKey(w, task)}`; }
 let REG = [];
@@ -293,7 +323,7 @@ function campWeeks(camp){
   const prepStart = new Date(open.getFullYear(), open.getMonth()-1, Math.min(open.getDate(), lastDay));
   const examWeek = camp.examWeek ?? 7;
   const weeks = [
-    { key:'prep', label:'开营筹备', short:'筹', type:'prep', examOffset:-1-examWeek, mon:prepStart, sun:addD(mon0,-1) },
+    { key:'prep', label:'开营筹备', short:'筹', type:'prep', examOffset:-1-examWeek, mon:prepStart, sun:addD(mon0,-1), openDate:open },
     { key:'open', label:'开营周', short:'开', type:'open', examOffset:-examWeek, courseScript:'course-w1', mon:mon0 },
   ];
   const skips = new Set(camp.skips || []);
@@ -332,6 +362,11 @@ function weekTasks(w){
   return base.concat(exam, SOP_EXTRAS[w.n] || []);
 }
 
+function taskDueDate(w, task){
+  if(task.daysBeforeOpen != null) return addD(w.openDate, -task.daysBeforeOpen);
+  return task.day === 'all' ? w.mon : addD(w.mon, (task.day+6)%7);
+}
+
 function trackingTasks(camp, weeks=campWeeks(camp)){
   const closing = weeks.find(w => w.n===13).sun;
   return SOP_TRACKING.map(task => {
@@ -363,7 +398,8 @@ function taskHtml(task, term, w, opts={}){
   const link = (task.links || (task.link ? [task.link] : [])).filter(key => LINKS[key])
     .map(key => `<a class="task-link" href="${esc(LINKS[key].url)}" target="_blank" rel="noopener noreferrer">${esc(LINKS[key].text)}</a>`).join(' · ');
   const tag = task.tag ? `<span class="task-tag ${task.tag}">${task.tag==='exam'?'考试':task.tag==='close'?'结营':'开营'}</span>` : '';
-  const time = task.time ? `<span class="task-time">${task.time}</span>` : '';
+  const timeLabel = task.daysBeforeOpen != null ? `${fmtS(taskDueDate(w, task))} · ${task.time}` : task.time;
+  const time = timeLabel ? `<span class="task-time">${esc(timeLabel)}</span>` : '';
   const late = opts.overdue && !isDone && !task.follow
     ? `<span class="task-late">逾期${opts.lateDay ? ' · '+opts.lateDay : ''}</span>` : '';
   const campTag = opts.campTag ? `<span class="follow-camp">${opts.campTag}</span>` : '';
@@ -393,7 +429,7 @@ function scriptCardsMarkup(group=true){
 }
 function scriptsForTask(week, task){
   const rows = TaskScripts.forKey(taskKey(week,task));
-  if(task.t==='发布课程及打卡等更新提醒') return TaskScripts.forId(week.courseScript);
+  if((task.id||task.t)==='发布课程及打卡等更新提醒') return TaskScripts.forId(week.courseScript);
   return rows;
 }
 function openTaskDetail(index){
@@ -588,7 +624,7 @@ function todaySection(campsData, today){
   const followHtml = campsData.flatMap(({camp, weeks}) =>
     weeks.concat(trackingTasks(camp, weeks).map(entry => entry.w)).flatMap(w => w.mon > today ? [] :
       weekTasks(w).filter(t => t.follow &&
-        (typeof t.day !== 'number' || addD(w.mon, (t.day+6)%7) <= today) &&
+        taskDueDate(w, t) <= today && (!t.untilOpen || today < w.openDate) &&
         !done[taskId(camp.term, w, t)])
         .map(t => taskHtml(t, camp.term, w, {campTag:`第${camp.term}期${w.tracking ? ' · '+fmt(w.mon) : ''}`}))
     )
@@ -722,7 +758,8 @@ function renderGate(){
       </form><div class="auth-help">沿用 Skill 市集和运营分析系统的账号。<br>还没有账号？先到 <a href="/skill-hub/index.html#/register">Skill 市集注册</a>，再请运营团队成员添加权限。</div>` : `
       <p role="alert">${esc(state.error)}</p><button class="btn primary" onclick="cloud.refresh()">重新连接</button>
       ${state.user ? '<button class="btn ghost" onclick="logout()">切换账号</button>' : '<button class="btn ghost" onclick="location.reload()">刷新页面</button>'}`}
-    <div class="auth-help"><a href="issue-intake.html">提交工作琐记到 GitHub ↗</a><br>本机旧排期仍保留，登录后可以选择导入。</div></div>`;
+    <div class="auth-help"><a href="issue-intake.html">提交工作琐记到 GitHub ↗</a><br>本机旧排期仍保留，登录后可以选择导入。</div>
+    ${window.PromptLibrary?.isLocal ? promptLibraryButton() : ''}</div>`;
 }
 async function login(event){
   event.preventDefault();
@@ -832,6 +869,7 @@ function render(){
         <div class="hdr-date">今天：${today.getFullYear()}年${today.getMonth()+1}月${today.getDate()}日&nbsp;周${WD[today.getDay()]}${running.length ? `&nbsp;·&nbsp;${running.length} 期进行中` : ''}</div>
       </div>
       <div class="sec-actions">
+        ${promptLibraryButton()}
         <a class="btn ghost" href="issue-intake.html" style="text-decoration:none">提交 Issue ↗</a>
         <button class="btn ghost" id="copybtn" onclick="copyLink()">复制分享链接</button>
         <button data-write class="btn primary" onclick="openForm(null)">＋ 添加营期</button>
@@ -857,7 +895,10 @@ function bootCloud(){
   cloud=new ScheduleCloud.Store(client,config.program,state=>{
     camps=state.camps;done={};
     for(const [id,task] of Object.entries(state.tasks))if(task.completed)done[id]=1;
-    if(state.phase!=='ready')closeForm();
+    if(state.phase!=='ready'){
+      closeForm();
+      if(!window.PromptLibrary?.isLocal)window.PromptLibrary?.close();
+    }
     render();
     document.querySelectorAll('[data-write]').forEach(button=>{button.disabled=!editable() || button.hasAttribute('data-unavailable');});
   });

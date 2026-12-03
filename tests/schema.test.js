@@ -22,10 +22,18 @@ test('database permissions, program isolation, stale edits, imports and shared t
   const snapshot=p=>rpc('schedule_snapshot',[p]);
   const setTask=(p,id,key,v,done)=>rpc('set_schedule_task',[p,id,key,v,done],['text','uuid','text','integer','boolean']);
   const importCamps=(p,rows)=>rpc('import_schedule_camps',[p,JSON.stringify(rows)],['text','jsonb']);
+  const promptFixture=[{id:'sample',title:'示例',label:'',body:'# 完整正文\n\n含 Markdown'}];
+  await pg.query('insert into public.schedule_prompt_library (program, prompts) values ($1, $2::jsonb)', ['ai', JSON.stringify(promptFixture)]);
+  const prompts=p=>rpc('read_schedule_prompt_library',[p]);
   await identity('','anon');await assert.rejects(snapshot('ai'),e=>e.code==='42501');
+  await assert.rejects(prompts('ai'),e=>e.code==='42501');
   await assert.rejects(saveExam('ai',1,null,null,6),e=>e.code==='42501');
   await identity(other);await assert.rejects(snapshot('ai'),/schedule_members_only/);
+  await assert.rejects(prompts('ai'),/schedule_members_only/);
   await identity(member);
+  assert.deepEqual(await prompts('ai'),promptFixture);
+  assert.deepEqual(await prompts('crawler'),[]);
+  await assert.rejects(pg.query('select prompts from public.schedule_prompt_library'),e=>e.code==='42501');
   const ai=await save('ai',1),crawler=await save('crawler',1);
   assert.notEqual(ai.id,crawler.id);assert.equal((await snapshot('ai')).camps.length,1);
   await assert.rejects(save('ai',1),e=>e.code==='23505');
