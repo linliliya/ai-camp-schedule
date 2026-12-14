@@ -146,11 +146,14 @@
       }
     }
     async mutate(name, params) {
+      return this.runWrite(() => this.rpc(name, params));
+    }
+    async runWrite(write) {
       if (this.state.phase !== 'ready' || !this.state.online || this.state.busy) throw errorOf(new Error('not ready'));
       const epoch = this.epoch;
       this.state.busy = true; this.readSequence++; this.emit();
       try {
-        const result = await this.rpc(name, params);
+        const result = await write(epoch);
         if (epoch !== this.epoch) throw errorOf({ message: 'session missing' });
         this.state.busy = false;
         await this.refresh();
@@ -174,11 +177,24 @@
       });
     }
     remove(camp) { return this.mutate('delete_schedule_camp', { p_id: camp.id, p_version: camp.version }); }
-    setTask(id, completed) {
+    taskParams(id, completed) {
       const divider = id.indexOf('|');
       if (divider < 0) throw new Error('Invalid task ID');
       const task = this.state.tasks[id];
-      return this.mutate('set_schedule_task', { p_camp_id: id.slice(0, divider), p_task_key: id.slice(divider + 1), p_version: task ? task.version : 0, p_completed: completed });
+      return { p_camp_id: id.slice(0, divider), p_task_key: id.slice(divider + 1), p_version: task ? task.version : 0, p_completed: completed };
+    }
+    setTask(id, completed) {
+      return this.mutate('set_schedule_task', this.taskParams(id, completed));
+    }
+    setTasks(ids, completed) {
+      // 一次捕获版本，按原有接口逐条保存。冲突时停止并刷新已保存的部分。
+      const changes = ids.map(id => this.taskParams(id, completed));
+      return this.runWrite(async epoch => {
+        for (const params of changes) {
+          if (epoch !== this.epoch) throw errorOf({ message:'session missing' });
+          await this.rpc('set_schedule_task', params);
+        }
+      });
     }
     importCamps(entries) { return this.mutate('import_schedule_camps', { p_camps: entries }); }
     async signIn(email, password) {

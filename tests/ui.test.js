@@ -88,6 +88,140 @@ test('logged out visitors do not fetch or render team data',async()=>{
  }finally{page.close();}
 });
 
+test('one weekly reminder, highlighted only on sharing days and no fetch',async()=>{
+ const page=await windowFor(server());
+ try{
+  const w=page.w,rows=[{weeks:[{type:'regular',n:3}],pos:0}];
+  w.fetch=()=>assert.fail('no remote material on dashboard');
+  for(let d=14;d<=20;d++){
+   const html=w.groupReminder(rows.concat(rows),new w.Date(2026,11,d));
+   assert.equal(html.match(/群分享提醒/g).length,1);
+   assert.equal(html.includes('aria-current'),d>=15&&d<=17);
+   assert.equal(html.includes('老带新'),d===16);
+   assert.equal((html.match(/openSharing\(/g)||[]).length,3);
+   assert.equal((html.match(/id="setup-entry-/g)||[]).length,3);
+  }
+  assert.equal(w.groupReminder([],new w.Date()),'');
+  w.localStorage.setItem(w.setupKey(3),'done');
+  const after=w.groupReminder(rows,new w.Date());
+  assert.doesNotMatch(after,/setup-entry-3/);
+  assert.match(after,/setup-entry-2/);
+  assert.match(after,/setup-entry-4/);
+  for(const day of [2,3,4]){
+   w.document.getElementById('agent-setup').dataset.day=day;
+   const text=w.setupText();
+   assert.match(text,new RegExp('每周'+'日一二三四五六'[day]+'北京时间 10:00'));
+   assert.doesNotMatch(text,/undefined|Muse/);
+   assert.ok(text.includes(['真实付费需求','减少重复劳动','SKILL.md'][day-2]));
+  }
+ }finally{page.close();}
+});
+
+test('Monday common work uses original per-camp keys, keeps existing checks and leaves class announcements separate',async()=>{
+ const backend=server();
+ for(const [index,open_date] of ['2026-09-27','2026-11-01','2026-11-29','2027-01-03'].entries()){
+  await backend.rpc('save_schedule_camp',{p_program:'ai',p_term:index+3,p_open_date:open_date,p_skips:[],p_exam_week:6});
+ }
+ const page=await windowFor(backend);
+ try{
+  const w=page.w,cloud=w.__test.cloud;
+  const monday=new w.Date(2026,11,14);
+  function panel(date=monday){
+   const rows=cloud.state.camps.map(camp=>{
+    const weeks=w.campWeeks(camp);return {camp,weeks,pos:w.campPos(weeks,date)};
+   });
+   const el=w.document.createElement('div');
+   el.innerHTML=w.todaySection(rows,date);
+   return el;
+  }
+  function common(){return panel().querySelector('.td-shared');}
+  const check=button=>w.toggleDone(Number(button.getAttribute('onclick').match(/\d+/)[0]));
+  const existing='camp-1|week-12|1|直播答疑文档同步到群公告的答疑文档文件夹';
+  await cloud.setTask(existing,true);
+  assert.equal(common().querySelectorAll('.task').length,3);
+  assert.equal(panel().querySelectorAll('.td-grid .task').length,7);
+  assert.equal(panel().querySelectorAll('.td-grid .td-block').length,3);
+  assert.match(panel().querySelector('.td-grid').textContent,/发送毕业作品/);
+  assert.equal(panel().querySelectorAll('.td-scopes button').length,9);
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'mixed');
+  await check(common().querySelector('.ckb'));
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'true');
+  assert.equal(cloud.state.tasks[existing].version,1);
+  assert.deepEqual(Object.keys(cloud.state.tasks).map(key=>key.split('|')[1]),['week-12','week-7','week-3']);
+  await check(common().querySelector('.td-scopes button'));
+  assert.equal(cloud.state.tasks[existing].completed,false);
+  assert.equal(common().querySelectorAll('.td-scopes button[aria-pressed=true]').length,2);
+  const tue=panel(w.addD(monday,1));
+  assert.equal(tue.querySelectorAll('.td-shared .task-late').length,3);
+  for(const [i,topic] of ['变现灵感','工作提效','Skill 与新模型'].entries()){
+   const el=panel(w.addD(monday,i+1));
+   const sharing=[...el.querySelectorAll('.td-shared .task-title-action')].filter(b=>b.textContent==='群分享 · '+topic);
+   assert.equal(sharing.length,1);
+   assert.doesNotMatch(el.querySelector('.td-grid')?.textContent||'',/群分享 ·/);
+  }
+  assert.doesNotMatch(tue.querySelector('.td-grid').textContent,/朋友圈/);
+  await check(common().querySelector('.ckb'));
+  await check(common().querySelector('.ckb'));
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'false');
+ }finally{page.close();}
+});
+
+test('shared checklist stops on conflict, refreshes partial results and never touches the next camp',async()=>{
+ const backend=server();
+ for(let i=1;i<=3;i++)await backend.rpc('save_schedule_camp',{p_program:'ai',p_term:i,p_open_date:'2030-01-06',p_skips:[]});
+ const page=await windowFor(backend);
+ try{
+  const cloud=page.w.__test.cloud;
+  const key='week-2|1|发布朋友圈 ①';
+  await backend.rpc('set_schedule_task',{p_camp_id:'camp-2',p_task_key:key,p_version:0,p_completed:false});
+  await assert.rejects(cloud.setTasks([1,2,3].map(i=>'camp-'+i+'|'+key),true),/其他人/);
+  assert.equal(cloud.state.tasks['camp-1|'+key].completed,true);
+  assert.equal(cloud.state.tasks['camp-2|'+key].completed,false);
+  assert.equal(cloud.state.tasks['camp-3|'+key],undefined);
+  assert.equal(cloud.state.busy,false);
+ }finally{page.close();}
+});
+
+
+test('local prompt comparison is read-only, cloud library is gated and week numbers ignore padding',async()=>{
+ const entry={id:'w4',title:'求职助手',label:'第04周',body:'# 练习'};
+ for(const local of [true,false]){
+  const dom=new JSDOM(fs.readFileSync(path.join(root,'index.html'),'utf8'),{
+   url:local?'http://127.0.0.1:8902/':'https://internal.aurange.cn/ai-camp-schedule/',runScripts:'outside-only'
+  });
+  const w=dom.window, el=id=>w.document.getElementById(id);
+  try{
+   w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+   w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+   let calls=0, reads=0, rows=[];
+   w.fetch=async()=>{reads++;return {ok:true,json:async()=>[entry]};};
+   const cloud={state:{phase:'login'},rpc:async name=>{
+    calls++;assert.equal(name,'read_schedule_prompt_library');return rows;
+   }};
+   w.eval(fs.readFileSync(path.join(root,'prompt-library.js'),'utf8'));
+   await w.PromptLibrary.open(cloud);
+   assert.equal(calls,0);
+   assert.equal(el('prompt-library').open,local);
+   w.PromptLibrary.close();
+   cloud.state.phase='ready';
+   await w.PromptLibrary.open(cloud);await tick();
+   assert.match(el('prompt-feedback').textContent,/为空/);
+   w.PromptLibrary.close();
+   rows=[entry];
+   await w.PromptLibrary.open(cloud);await tick();
+   assert.equal(calls,2);assert.equal(reads,local?3:0);
+   assert.match(el('prompt-feedback').textContent,local?/与团队云端一致/:/团队云端 · 共 1 份/);
+   assert.equal(el('prompt-results').children.length,1);
+   assert.doesNotMatch(el('prompt-results').textContent,/群选稿|变现灵感/);
+   el('prompt-search').value='第4周';
+   el('prompt-search').dispatchEvent(new w.Event('input'));
+   el('prompt-results').querySelector('button').click();
+   assert.equal(el('prompt-body').textContent,entry.body);
+  }finally{w.close();}
+ }
+});
+
+
 async function createCamp(backend,skips=[]){
  const result=await backend.rpc('save_schedule_camp',{p_program:'ai',p_id:null,p_term:1,p_open_date:'2030-01-06',p_skips:skips});
  return result.data;
