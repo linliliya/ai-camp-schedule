@@ -35,6 +35,48 @@ class ReminderPlanTest {
         assertTrue(next.events.single().taskId.contains("提醒本周作业提交截止"))
         assertTrue(engine.allTasks(snapshot).filter { it.template.time in listOf("上午", "直播前", "直播后", "考前") }.all { it.clockTime == null })
     }
+
+    @Test fun finalHomeworkAndGraduationFormHaveIndependentRemindersEvenAfterAWeekOff() {
+        val camp = snapshot.camps.single().copy(skips = setOf(12))
+        val current = Snapshot(listOf(camp))
+        val closing = engine.phases(camp).single { it.week == 13 }
+        val sunday = closing.start.minusDays(1)
+        val wednesday = closing.start.plusDays(2)
+        val tasks = engine.allTasks(current)
+        val homework = tasks.single { it.key == "week-12|0|提醒本周作业提交截止" }
+        val form = tasks.single { it.key == "week-12|3|截止收集毕业作品与展示意愿" }
+        assertEquals(sunday, homework.date)
+        assertEquals(closing.start, homework.clockDate)
+        assertEquals(LocalTime.MIDNIGHT, homework.clockTime)
+        assertEquals(wednesday, form.clockDate)
+        assertEquals(LocalTime.of(23, 59), form.clockTime)
+
+        val first = plan.next(current, settings(), sunday.atTime(23, 0).atZone(BUSINESS_ZONE).toInstant())!!
+        assertEquals(homework.id, first.events.single().taskId)
+        assertEquals(sunday.atTime(23, 45).atZone(BUSINESS_ZONE).toInstant().toEpochMilli(), first.at)
+        val submitted = current.copy(tasks = mapOf(homework.id to TaskState(true, 1)))
+        val second = plan.next(submitted, settings(), wednesday.atTime(23, 0).atZone(BUSINESS_ZONE).toInstant())!!
+        assertEquals(form.id, second.events.single().taskId)
+        assertEquals(wednesday.atTime(23, 44).atZone(BUSINESS_ZONE).toInstant().toEpochMilli(), second.at)
+    }
+
+    @Test fun anExistingCustomMessageReminderRequiresEveryConfirmedPrerequisite() {
+        val tasks = engine.allTasks(snapshot)
+        val review = tasks.single { it.key == "week-12|3|closing-homework-12-review" }
+        val ranking = tasks.single { it.key == "week-12|2|closing-final-growth" }
+        val addresses = tasks.single { it.key == "week-12|2|closing-top5-addresses" }
+        val confirm = tasks.single { it.key == "week-12|2|closing-top5-confirm" }
+        val now = confirm.date.atTime(10, 0).atZone(BUSINESS_ZONE).toInstant()
+        val custom = mapOf(confirm.id to now.plusSeconds(900).toEpochMilli())
+        val chain = listOf(review, ranking, addresses)
+        val ready = snapshot.copy(tasks = chain.associate { it.id to TaskState(true, 1) })
+        assertEquals(confirm.id, plan.next(ready, settings(), now, custom)!!.events.single().taskId)
+        for (task in chain) {
+            val reopened = ready.copy(tasks = ready.tasks + (task.id to TaskState(false, 2)))
+            assertFalse(plan.next(reopened, settings(), now, custom)!!.events.any { it.taskId == confirm.id })
+        }
+    }
+
     @Test fun customReminderOverridesDefaultAndDeliveredEventsAreSkipped() {
         val now = time("2026-10-31T13:00:00")
         val default = plan.next(snapshot, settings(), now)!!

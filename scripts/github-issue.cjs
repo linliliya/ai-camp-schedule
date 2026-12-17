@@ -32,6 +32,28 @@ function receipt(issue,repo){
   if(!issue||!Number.isSafeInteger(issue.number)||issue.number<=0||issue.html_url!==`https://github.com/${repo}/issues/${issue.number}`)throw new Problem('GitHub 回执未能确认，请先核对结果。',502,true);
   return {number:issue.number,url:issue.html_url,title:issue.title||'',created:issue.created_at||new Date().toISOString(),repo,state:issue.state||'open'};
 }
+// Keep the original journal digest format so pre-upgrade attempts remain comparable.
+function prepare(draft,target){
+  const images=draft.images.map(i=>({id:i.id,mime:i.mime,hash:createHash('sha256').update(i.bytes).digest('hex')}));
+  const fingerprint=createHash('sha256').update(JSON.stringify({body:draft.body,images})).digest('hex');
+  const attachments=draft.images.map(image=>{
+    const file=`attachments/${draft.id}/${image.id}.${image.extension}`;
+    const sha=createHash('sha1').update(`blob ${image.bytes.length}\0`).update(image.bytes).digest('hex');
+    return {id:image.id,data:image.data,sha,endpoint:`/repos/${target.repo}/contents/${file}`,link:`../blob/${encodeURIComponent(target.branch)}/${file}?raw=true`};
+  });
+  const links=new Map(attachments.map(a=>[a.id,a.link]));
+  const text=draft.body.replace(/camp-image:([A-Za-z0-9-]+)/g,(_,id)=>links.get(id));
+  const legacy=text.trimEnd()+`\n\n<!-- camp-issue:${draft.id} -->`;
+  const body=legacy+`\n<!-- camp-digest:${fingerprint} -->`;
+  return {id:draft.id,title:draft.title,fingerprint,attachments,legacy,body,trimmed:text!==text.trimEnd()};
+}
+function differentContent(reconciling,missing=false){
+  const reason=missing?'未找到原回执对应的 Issue。':'已有提交记录，但正文或原图已修改或无法核实。';
+  const message=reason+(reconciling?'已保留本稿，请核对原记录后另存新稿。':'已保留本稿，请先核对提交结果。');
+  const error=new Problem(message,409,!reconciling);
+  error.canCopy=reconciling;
+  return error;
+}
 function ghRequest(method,endpoint,payload){
   return new Promise((resolve,reject)=>{
     const args=['api',endpoint,'--method',method,'--hostname','github.com','-H','Accept: application/vnd.github+json'];
@@ -68,45 +90,92 @@ class GitHubClient {
       const rows=await this.request('GET',`/repos/${target.repo}/issues?state=all&sort=created&direction=desc&per_page=100&page=${page}`);
       if(!Array.isArray(rows))throw new Problem('核对结果格式异常，请保留草稿。',502,true);
       const found=rows.find(row=>!row.pull_request&&typeof row.body==='string'&&row.body.includes(`<!-- camp-issue:${id} -->`));
-      if(found)return receipt(found,target.repo);if(rows.length<100)return null;
+      if(found)return found;if(rows.length<100)return null;
     }
     throw new Problem('记录较多，尚未完整核对，请保留草稿到 GitHub 检查。',409,true);
   }
   async exclusive(key,action){const prior=this.queues.get(key)||Promise.resolve();const next=prior.catch(()=>{}).then(action);this.queues.set(key,next);try{return await next;}finally{if(this.queues.get(key)===next)this.queues.delete(key);}}
-  async reconcile(name,id){
-    if(!validId(id))throw new Problem('草稿标识无效。');const target=await this.repository(name),key=`${target.accountId}:${target.repo.toLowerCase()}:${id}`;
+  async attachment(file){
+    try{return await this.request('GET',file.endpoint);}
+    catch(error){if(error.status===404)return null;throw error;}
+  }
+  remember(key,target,draft,issue){
+    const saved={...receipt(issue,target.repo),draftId:draft.id,fingerprint:draft.fingerprint};
+    this.journal.set(key,{fingerprint:draft.fingerprint,state:'success',receipt:saved});
+    return saved;
+  }
+  async readReceipt(target,id,known,reconciling){
+    const number=known.number;
+    if(!Number.isSafeInteger(number)||number<=0||known.repo!==target.repo||
+      known.url!==`https://github.com/${target.repo}/issues/${number}`||
+      (known.draftId!==undefined&&known.draftId!==id))throw differentContent(reconciling);
+    let issue;
+    try{issue=await this.request('GET',`/repos/${target.repo}/issues/${number}`);}
+    catch(error){
+      if(error.status===404)throw differentContent(reconciling,true);
+      throw new Problem('暂时无法读取原 Issue，已保留本稿，请稍后再核对。',error.status||502,true);
+    }
+    if(!issue||issue.pull_request||issue.number!==number||issue.html_url!==known.url)throw differentContent(reconciling,true);
+    return issue;
+  }
+  async previous(key,target,id,draft,old,reconciling){
+    // A journal receipt locates an Issue. It cannot prove that its text and attachments still exist.
+    const known=old?.receipt;
+    const found=known?await this.readReceipt(target,id,known,reconciling):await this.find(target,id);
+    if(!known&&!found)return null;
+    if(!draft)throw new Problem('请更新并刷新网页，使用当前正文和原图核对。已保留草稿。',409,true);
+    if(known&&old.fingerprint&&old.fingerprint!==draft.fingerprint)throw differentContent(reconciling);
+    // Older versions stripped trailing whitespace. Without a matching local digest we cannot
+    // tell whether a restored draft's trailing text was part of the original submission.
+    const legacyMatches=found?.body===draft.legacy&&(!draft.trimmed||old?.fingerprint===draft.fingerprint);
+    if(!found||(found.body!==draft.body&&!legacyMatches))throw differentContent(reconciling);
+    // Check the actual Git blobs as well as the rendered Markdown.
+    for(const file of draft.attachments){
+      let remote;
+      try{remote=await this.attachment(file);}
+      catch(error){throw new Problem('暂时无法核验原图，已保留本稿，请稍后再核对。',error.status||502,true);}
+      if(remote?.sha!==file.sha)throw differentContent(reconciling);
+    }
+    return this.remember(key,target,draft,found);
+  }
+  async reconcile(name,id,input){
+    if(!validId(id))throw new Problem('草稿标识无效。');
+    if(input&&(input.id!==id||input.repo!==name))throw new Problem('核对的稿件或仓库不一致。',409,true);
+    const target=await this.repository(name),key=`${target.accountId}:${target.repo.toLowerCase()}:${id}`;
+    const draft=input?prepare(validate(input),target):null;
     return this.exclusive(key,async()=>{
-      const old=this.journal.get(key);if(old?.receipt)return {receipt:old.receipt};
-      const found=await this.find(target,id);
-      if(found)this.journal.set(key,{...old,receipt:found,state:'success'});
-      else if(old)this.journal.set(key,{...old,state:'retry'});
+      const old=this.journal.get(key);
+      const found=await this.previous(key,target,id,draft,old,true);
+      if(!found&&old)this.journal.set(key,{...old,state:'retry'});
       return {receipt:found,canRetry:!found};
     });
   }
   async submit(input){
-    const draft=validate(input),target=await this.repository(draft.repo),key=`${target.accountId}:${target.repo.toLowerCase()}:${draft.id}`;
+    const validated=validate(input),target=await this.repository(validated.repo);
+    const draft=prepare(validated,target),key=`${target.accountId}:${target.repo.toLowerCase()}:${draft.id}`;
     return this.exclusive(key,async()=>{
-      const fingerprint=createHash('sha256').update(JSON.stringify({body:draft.body,images:draft.images.map(i=>({id:i.id,mime:i.mime,hash:createHash('sha256').update(i.bytes).digest('hex')}))})).digest('hex');
-      const old=this.journal.get(key);
-      if(old?.receipt){if(old.fingerprint&&old.fingerprint!==fingerprint)throw new Problem('此稿件已有成功回执，但当前内容已修改。请先核对原提交并另记修改内容。',409,true);return {receipt:old.receipt};}
+      const {fingerprint}=draft,old=this.journal.get(key);
       if(old?.state==='creating')throw new Problem('上次提交结果尚未确认，请先点“核对提交结果”。',409,true);
-      if(old?.fingerprint&&old.fingerprint!==fingerprint)throw new Problem('这份稿件已有提交尝试。请保留当前稿，另存新稿后提交修改后的内容。',409);
-      const previous=await this.find(target,draft.id);
-      if(previous){this.journal.set(key,{fingerprint,state:'success',receipt:previous});return {receipt:previous};}
+      const previous=await this.previous(key,target,draft.id,draft,old,false);
+      if(previous)return {receipt:previous};
+      if(old?.fingerprint&&old.fingerprint!==fingerprint){
+        throw Object.assign(new Problem('这份稿件已有提交尝试，修改后请另存新稿再提交。',409),{canCopy:true});
+      }
       this.journal.set(key,{fingerprint,state:'uploading'});
-      let body=draft.body;
-      for(const image of draft.images){
-        const file=`attachments/${draft.id}/${image.id}.${image.extension}`,endpoint=`/repos/${target.repo}/contents/${file}`;
-        let existing;try{existing=await this.request('GET',endpoint);}catch(error){if(error.status!==404)throw error;}
-        const sha=createHash('sha1').update(`blob ${image.bytes.length}\0`).update(image.bytes).digest('hex');
-        if(existing){if(existing.sha!==sha)throw new Problem('同名附件内容不同，已保留草稿，请另存新稿。',409);}
-        else await this.request('PUT',endpoint,{message:`Add issue attachment ${draft.id}`,content:image.data});
-        body=body.replaceAll(`camp-image:${image.id}`,`../blob/${encodeURIComponent(target.branch)}/${file}?raw=true`);
+      for(const file of draft.attachments){
+        const existing=await this.attachment(file);
+        if(existing&&existing.sha!==file.sha)throw Object.assign(new Problem('同名附件内容不同，已保留草稿，请另存新稿。',409),{canCopy:true});
+        if(!existing){
+          const uploaded=await this.request('PUT',file.endpoint,{message:`Add issue attachment ${draft.id}`,content:file.data});
+          const sha=uploaded?.content?.sha??(await this.attachment(file))?.sha;
+          if(sha!==file.sha)throw new Problem('附件上传后未能核验原图，已保留草稿，未创建 Issue。',502);
+        }
       }
       this.journal.set(key,{fingerprint,state:'creating'});
       try{
-        const result=await this.request('POST',`/repos/${target.repo}/issues`,{title:draft.title,body:body.trimEnd()+`\n\n<!-- camp-issue:${draft.id} -->`});
-        const saved=receipt(result,target.repo);this.journal.set(key,{fingerprint,state:'success',receipt:saved});return {receipt:saved};
+        const result=await this.request('POST',`/repos/${target.repo}/issues`,{title:draft.title,body:draft.body});
+        if(result?.body!==draft.body)throw new Problem('回执正文未能确认，原稿已保留。请先核对提交结果。',502,true);
+        return {receipt:this.remember(key,target,draft,result)};
       }catch(error){
         if(error.status>=400&&error.status<500&&!error.uncertain)this.journal.set(key,{fingerprint,state:'retry'});
         else error.uncertain=true;

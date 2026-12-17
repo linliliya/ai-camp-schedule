@@ -4,14 +4,26 @@ $appDir = $PSScriptRoot
 $contentDir = Join-Path (Split-Path -Parent $appDir) 'AI编程SOP'
 $stateDir = Join-Path $appDir '.state'
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
-if (-not (Test-Path -LiteralPath (Join-Path $appDir 'dist\index.html'))) {
+$bundle = Get-Item -LiteralPath (Join-Path $appDir 'dist\index.html') -ErrorAction SilentlyContinue
+$inputs = @(
+    Get-ChildItem -LiteralPath (Join-Path $appDir 'src') -File -Recurse -ErrorAction SilentlyContinue
+    foreach ($name in 'index.html','package.json','package-lock.json') {
+        Get-Item -LiteralPath (Join-Path $appDir $name) -ErrorAction SilentlyContinue
+    }
+)
+$needsBuild = -not $bundle -or ($inputs | Where-Object { $_.LastWriteTimeUtc -gt $bundle.LastWriteTimeUtc })
+$hasVite = Test-Path -LiteralPath (Join-Path $appDir 'node_modules\vite\package.json')
+if ($needsBuild -and $bundle -and (-not $hasVite -or -not (Get-Command npm.cmd -ErrorAction SilentlyContinue))) {
+    Write-Warning '源码比已打包页面新。暂用已有页面。需要更新时请安装 Node.js 24，在项目根目录运行 npm.cmd --prefix local-sop ci 后重新启动。'
+} elseif ($needsBuild) {
+    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { throw '首次构建知识库请先安装 Node.js 24 或更新版本。' }
     Push-Location $appDir
     try {
-        if (-not (Test-Path -LiteralPath (Join-Path $appDir 'node_modules'))) {
-            & npm ci --no-fund --no-audit
+        if (-not $hasVite) {
+            & npm.cmd ci --no-fund --no-audit
             if ($LASTEXITCODE -ne 0) { throw '前端依赖安装失败。' }
         }
-        & npm run build
+        & npm.cmd run build
         if ($LASTEXITCODE -ne 0) { throw '前端构建失败。' }
     } finally { Pop-Location }
 }

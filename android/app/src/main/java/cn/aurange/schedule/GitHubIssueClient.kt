@@ -116,7 +116,8 @@ class GitHubIssueClient(private val transport: GitHubTransport = GitHubHttps, pr
                     val repos = JSONObject(accepted(request("GET", "/user/installations/${installation.getLong("id")}/repositories?per_page=100&page=$repoPage"))).getJSONArray("repositories")
                     for (j in 0 until repos.length()) {
                         val repo = repos.getJSONObject(j)
-                        if (!repo.getJSONObject("owner").getString("login").equals(login, true) || !repo.optBoolean("private") || repo.optBoolean("archived") || !repo.optBoolean("has_issues", true)) continue
+                        if (!repo.getJSONObject("owner").getString("login").equals(login, true) || !repo.optBoolean("private") ||
+                            repo.optBoolean("archived") || repo.optBoolean("disabled") || !repo.optBoolean("has_issues", true)) continue
                         result += GitHubRepo(login, repo.getString("name"), repo.getLong("id"), repo.optString("default_branch", "main"))
                     }
                     if (repos.length() < 100) break
@@ -128,8 +129,51 @@ class GitHubIssueClient(private val transport: GitHubTransport = GitHubHttps, pr
         throw GitHubProblem("授权安装数量过多，请缩小范围后重试。")
     }
     private fun base(repo: GitHubRepo) = "/repos/${repo.fullName}"
+    // The view model creates a client per operation. Its token is immutable, but the
+    // repository can change between attachments, so never cache its permissions.
+    private val identity by lazy { me() }
+    private var attachmentTarget: Pair<String, GitHubRepo>? = null
+    private fun checkedRepository(repo: GitHubRepo, binding: String): GitHubRepo {
+        try {
+            val id = identity.getLong("id")
+            if (id <= 0 || repo.id <= 0 || binding != "$id:${repo.id}" ||
+                !identity.getString("login").equals(repo.owner, true)) {
+                throw GitHubProblem("GitHub 账号与所选仓库不匹配，请重新连接并选择仓库。草稿仍保留。")
+            }
+            val json = JSONObject(accepted(request("GET", base(repo))))
+            val owner = json.getJSONObject("owner")
+            val branch = json.opt("default_branch") as? String
+            if (json.getLong("id") != repo.id || owner.getLong("id") != id ||
+                !owner.getString("login").equals(repo.owner, true) ||
+                !json.getString("full_name").equals(repo.fullName, true) ||
+                json.opt("private") != true || (json.has("visibility") && json.opt("visibility") != "private") ||
+                json.opt("archived") != false || json.opt("disabled") != false || json.opt("has_issues") != true ||
+                branch.isNullOrBlank()) {
+                throw GitHubProblem("请重新选择本人拥有、未停用或归档、已开启 Issues 的私有仓库。草稿仍保留。")
+            }
+            return repo.copy(branch = branch)
+        } catch (e: GitHubProblem) {
+            // A failed metadata GET never means a POST might have succeeded.
+            if (!e.uncertain) throw e
+            throw GitHubProblem("未能确认仓库状态，请稍后重试。草稿仍保留。")
+        } catch (_: org.json.JSONException) {
+            throw GitHubProblem("无法确认 GitHub 账号或仓库信息，请刷新后重试。草稿仍保留。")
+        }
+    }
+    private fun submissionTarget(repo: GitHubRepo, draft: IssueDraft): GitHubRepo {
+        if (draft.repository.isNotEmpty() && !draft.repository.equals(repo.fullName, true)) {
+            throw GitHubProblem("草稿的目标仓库已变更，请重新选择对应仓库。草稿仍保留。")
+        }
+        val current = checkedRepository(repo, draft.binding)
+        val previous = attachmentTarget
+        if (previous != null && previous.first == draft.id && previous.second != current) {
+            throw GitHubProblem("上传期间仓库或默认分支已变更，请重新核对后提交。草稿仍保留。")
+        }
+        return current
+    }
     fun issues(repo: GitHubRepo, binding: String, page: Int = 1): IssuePage {
         require(page in 1..10000)
+        checkedRepository(repo, binding)
         val array = JSONArray(accepted(request("GET", "${base(repo)}/issues?state=all&sort=created&direction=desc&per_page=20&page=$page")))
         val entries = (0 until array.length()).map { array.getJSONObject(it) }.filter { !it.has("pull_request") }.map {
             val number = it.getInt("number")
@@ -143,21 +187,28 @@ class GitHubIssueClient(private val transport: GitHubTransport = GitHubHttps, pr
         require(image.key.matches(Regex("[a-zA-Z0-9-]+")) && draft.id.matches(Regex("[a-zA-Z0-9-]+")))
         val extension = when (image.mime) { "image/png" -> "png"; "image/jpeg" -> "jpg"; "image/webp" -> "webp"; "image/gif" -> "gif"; else -> throw IllegalArgumentException("请使用 JPG、PNG、WebP 或 GIF 图片。") }
         val path = "attachments/${draft.id}/${image.key}.$extension"
-        val existing = request("GET", "${base(repo)}/contents/$path")
+        val target = submissionTarget(repo, draft)
+        attachmentTarget = draft.id to target
+        val ref = URLEncoder.encode(target.branch, "UTF-8").replace("+", "%20")
+        val existing = request("GET", "${base(repo)}/contents/$path?ref=$ref")
         if (existing.status == 200) {
             val expected = MessageDigest.getInstance("SHA-1").digest("blob ${bytes.size}\u0000".toByteArray(Charsets.UTF_8) + bytes).joinToString("") { "%02x".format(it) }
             check(JSONObject(existing.text).getString("sha") == expected) { "同名附件内容不同，已保留草稿，请重新选图。" }
             return path
         }
         if (existing.status != 404) accepted(existing)
-        accepted(request("PUT", "${base(repo)}/contents/$path", JSONObject().put("message", "Add issue attachment ${draft.id}").put("content", Base64.getEncoder().encodeToString(bytes))), setOf(201))
+        accepted(request("PUT", "${base(repo)}/contents/$path", JSONObject().put("message", "Add issue attachment ${draft.id}")
+            .put("branch", target.branch).put("content", Base64.getEncoder().encodeToString(bytes))), setOf(201))
         return path
+    }
+    private fun issueBody(target: GitHubRepo, draft: IssueDraft): String {
+        val images = draft.images.mapIndexed { index, image -> "![图片 ${index + 1}](../blob/${URLEncoder.encode(target.branch, "UTF-8").replace("+", "%20")}/${image.uploaded}?raw=true)" }.joinToString("\n\n")
+        return draft.body.trimEnd() + (if (images.isEmpty()) "" else "\n\n$images") + "\n\n" + marker(draft)
     }
     fun create(repo: GitHubRepo, draft: IssueDraft): IssueReceipt {
         validate(draft)
         require(draft.images.all { it.uploaded.matches(Regex("attachments/${Regex.escape(draft.id)}/[A-Za-z0-9-]+\\.(png|jpg|webp|gif)")) }) { "还有图片未完成上传。" }
-        val images = draft.images.mapIndexed { index, image -> "![图片 ${index + 1}](../blob/${URLEncoder.encode(repo.branch, "UTF-8").replace("+", "%20")}/${image.uploaded}?raw=true)" }.joinToString("\n\n")
-        val body = draft.body.trimEnd() + (if (images.isEmpty()) "" else "\n\n$images") + "\n\n" + marker(draft)
+        val body = issueBody(submissionTarget(repo, draft), draft)
         val reply = request("POST", "${base(repo)}/issues", JSONObject().put("title", title(draft.body)).put("body", body))
         val text = accepted(reply, setOf(201))
         return try {
@@ -168,12 +219,19 @@ class GitHubIssueClient(private val transport: GitHubTransport = GitHubHttps, pr
         } catch (_: Exception) { throw GitHubProblem("GitHub 回执未能确认，请先核对提交结果。", true) }
     }
     fun find(repo: GitHubRepo, draft: IssueDraft): IssueReceipt? {
+        val expected = issueBody(submissionTarget(repo, draft), draft).replace("\r\n", "\n")
         for (page in 1..100) {
             val array = JSONArray(accepted(request("GET", "${base(repo)}/issues?state=all&sort=created&direction=desc&per_page=100&page=$page")))
             for (i in 0 until array.length()) {
                 val issue = array.getJSONObject(i)
-                if (!issue.has("pull_request") && issue.optString("body").contains(marker(draft))) {
-                    val number = issue.getInt("number"); return IssueReceipt(number, "https://github.com/${repo.fullName}/issues/$number")
+                val body = issue.optString("body").replace("\r\n", "\n")
+                if (!issue.has("pull_request") && body.contains(marker(draft))) {
+                    val number = issue.optInt("number")
+                    val url = "https://github.com/${repo.fullName}/issues/$number"
+                    if (body != expected || number <= 0 || issue.optString("html_url") != url) {
+                        throw GitHubProblem("找到相同标记，但内容或回执与本机草稿不一致，请到 GitHub 核对。草稿仍保留。", true)
+                    }
+                    return IssueReceipt(number, url)
                 }
             }
             if (array.length() < 100) return null

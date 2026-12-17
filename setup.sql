@@ -1,5 +1,52 @@
 -- Shared schedules. Reuses the internal operations team's existing membership.
--- Apply to the existing Supabase project before publishing the frontend.
+-- Apply in one batch. The host owns the live access rules. See docs/schedule-database.md.
+do $preflight$
+begin
+  if to_regclass('auth.users') is null or to_regprocedure('auth.uid()') is null
+     or to_regrole('anon') is null or to_regrole('authenticated') is null then
+    raise exception 'schedule_auth_dependencies_missing' using errcode = '55000',
+      hint = 'Check the Supabase project, auth.users, auth.uid(), anon and authenticated before installing schedules.';
+  end if;
+  if not exists (
+    select 1 from pg_proc where oid = coalesce(to_regprocedure('public.has_app_access(text)'),
+                                             to_regprocedure('public.is_camp_review_member()'))
+    and prokind = 'f' and prorettype = 'boolean'::regtype and not proretset
+  ) then
+    raise exception 'schedule_membership_missing' using errcode = '55000',
+      hint = 'Check the host membership function and its boolean result. See docs/schedule-database.md.';
+  end if;
+  -- Never fill a gap in an existing deployment with a potentially broader default.
+  if to_regclass('public.schedule_camps') is not null or to_regclass('public.schedule_tasks') is not null
+     or to_regprocedure('public.schedule_require_member(text)') is not null then
+    if to_regprocedure('public.schedule_require_member(text)') is null
+       or not exists (select 1 from pg_policy where polrelid = to_regclass('public.schedule_camps')
+                      and polname = 'schedule_camps_member_read')
+       or not exists (select 1 from pg_policy where polrelid = to_regclass('public.schedule_tasks')
+                      and polname = 'schedule_tasks_member_read') then
+      raise exception 'schedule_access_incomplete' using errcode = '55000',
+        hint = 'Have the host administrator verify the schedule guard and both read policies before retrying.';
+    end if;
+    -- Do not silently undo a host administrator's explicit restriction.
+    if not has_table_privilege('authenticated','public.schedule_camps','select')
+       or not has_table_privilege('authenticated','public.schedule_tasks','select')
+       or exists (
+         select 1 from pg_proc where oid in (
+           to_regprocedure('public.schedule_snapshot(text)'),
+           to_regprocedure('public.read_schedule_prompt_library(text)'),
+           to_regprocedure('public.save_schedule_camp(text,uuid,integer,integer,date,integer[])'),
+           to_regprocedure('public.save_schedule_camp(text,uuid,integer,integer,date,integer[],integer)'),
+           to_regprocedure('public.delete_schedule_camp(text,uuid,integer)'),
+           to_regprocedure('public.set_schedule_task(text,uuid,text,integer,boolean)'),
+           to_regprocedure('public.import_schedule_camps(text,jsonb)')
+         ) and not has_function_privilege('authenticated',oid,'execute')
+       ) then
+      raise exception 'schedule_grants_restricted' using errcode = '55000',
+        hint = 'Existing table or API access is restricted. Review grants with the host administrator.';
+    end if;
+  end if;
+end;
+$preflight$;
+
 create table if not exists public.schedule_camps (
   id uuid primary key default gen_random_uuid(),
   program text not null check (program in ('ai', 'crawler')),
@@ -40,25 +87,48 @@ alter table public.schedule_tasks enable row level security;
 revoke all on public.schedule_camps, public.schedule_tasks from public, anon, authenticated;
 grant select on public.schedule_camps, public.schedule_tasks to authenticated;
 
-drop policy if exists schedule_camps_member_read on public.schedule_camps;
-create policy schedule_camps_member_read on public.schedule_camps for select to authenticated
-  using ((select public.is_camp_review_member()));
-drop policy if exists schedule_tasks_member_read on public.schedule_tasks;
-create policy schedule_tasks_member_read on public.schedule_tasks for select to authenticated
-  using ((select public.is_camp_review_member()) and exists (
-    select 1 from public.schedule_camps c where c.id = camp_id and c.deleted_at is null));
-
-create or replace function public.schedule_require_member(p_program text)
-returns void language plpgsql security definer set search_path = '' as $$
+-- Bootstrap once. Replacing the host's guard or RLS on upgrade would reset app access.
+do $bootstrap$
 begin
-  if auth.uid() is null or not public.is_camp_review_member() then
-    raise exception 'schedule_members_only' using errcode = '42501';
-  end if;
-  if p_program is null or p_program not in ('ai', 'crawler') then
-    raise exception 'schedule_invalid_program' using errcode = '22023';
+  if to_regprocedure('public.schedule_require_member(text)') is not null then return; end if;
+  if to_regprocedure('public.has_app_access(text)') is not null then
+    create policy schedule_camps_member_read on public.schedule_camps for select to authenticated
+      using ((select auth.uid()) is not null and public.has_app_access(program));
+    create policy schedule_tasks_member_read on public.schedule_tasks for select to authenticated
+      using ((select auth.uid()) is not null and public.has_app_access(program) and exists (
+        select 1 from public.schedule_camps c where c.id = camp_id and c.deleted_at is null));
+    create function public.schedule_require_member(p_program text)
+    returns void language plpgsql security definer set search_path = '' as $$
+    begin
+      if p_program is null or p_program not in ('ai', 'crawler') then
+        raise exception 'schedule_invalid_program' using errcode = '22023';
+      end if;
+      if auth.uid() is null or public.has_app_access(p_program) is not true then
+        raise exception 'schedule_members_only' using errcode = '42501';
+      end if;
+    end;
+    $$;
+  else
+    -- Older projects only have the review team membership function.
+    create policy schedule_camps_member_read on public.schedule_camps for select to authenticated
+      using ((select auth.uid()) is not null and (select public.is_camp_review_member()));
+    create policy schedule_tasks_member_read on public.schedule_tasks for select to authenticated
+      using ((select auth.uid()) is not null and (select public.is_camp_review_member()) and exists (
+        select 1 from public.schedule_camps c where c.id = camp_id and c.deleted_at is null));
+    create function public.schedule_require_member(p_program text)
+    returns void language plpgsql security definer set search_path = '' as $$
+    begin
+      if auth.uid() is null or public.is_camp_review_member() is not true then
+        raise exception 'schedule_members_only' using errcode = '42501';
+      end if;
+      if p_program is null or p_program not in ('ai', 'crawler') then
+        raise exception 'schedule_invalid_program' using errcode = '22023';
+      end if;
+    end;
+    $$;
   end if;
 end;
-$$;
+$bootstrap$;
 
 create or replace function public.schedule_snapshot(p_program text)
 returns jsonb language plpgsql security definer set search_path = '' as $$

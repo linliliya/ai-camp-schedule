@@ -3,6 +3,14 @@
   const DB='camp-issue-rich-v1',KEY='notebook',clone=value=>structuredClone(value),now=()=>new Date().toISOString(),uid=()=>root.crypto.randomUUID();
   const fresh=repo=>({id:uid(),repo,body:'',images:[],created:now(),updated:now(),uncertain:false});
   const meaningful=d=>d.body.trim()||d.images.length;
+  const timestamp=d=>typeof d.updated==='string'&&Number.isFinite(Date.parse(d.updated))?Date.parse(d.updated):0;
+  // Match the service's journal format, including image bytes, before removing any local draft.
+  const hash=async blob=>[...new Uint8Array(await root.crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))].map(x=>x.toString(16).padStart(2,'0')).join('');
+  async function fingerprint(draft){
+    const images=[];
+    for(const image of draft.images)images.push({id:image.id,mime:image.mime,hash:await hash(image.blob)});
+    return hash(new Blob([JSON.stringify({body:draft.body,images})]));
+  }
   function validate(book){
     if(!book||book.schema!==1||!Array.isArray(book.drafts)||!Array.isArray(book.records)||typeof book.repo!=='string'||!book.drafts.some(d=>d.id===book.activeId))throw Error('图文草稿结构异常，已保留原数据。');
     const ids=new Set();
@@ -28,7 +36,8 @@
     });}
     get current(){return clone(this.state.drafts.find(d=>d.id===this.state.activeId));}
     get repo(){return this.current.repo||this.state.repo;}
-    get drafts(){return clone(this.state.drafts.filter(meaningful).sort((a,b)=>b.updated.localeCompare(a.updated)));}
+    get count(){return this.state.drafts.filter(meaningful).length;}
+    get drafts(){return clone(this.state.drafts.filter(meaningful).sort((a,b)=>timestamp(b)-timestamp(a)));}
     async reload(){await this.initialize();return this.current;}
     change(action){return new Promise((resolve,reject)=>{
       const tx=this.db.transaction('state','readwrite'),table=tx.objectStore('state'),read=table.get(KEY);let next,cause;
@@ -40,13 +49,31 @@
     newDraft(){return this.change(book=>{const d=fresh(this.repo);book.drafts.push(d);book.activeId=d.id;});}
     select(id){return this.change(book=>{if(!book.drafts.some(d=>d.id===id))throw Error('这份草稿已不存在。');book.activeId=id;});}
     clear(){return this.change(book=>{book.drafts=book.drafts.filter(d=>d.id!==book.activeId);const d=fresh(this.repo);book.drafts.push(d);book.activeId=d.id;});}
-    async recover(value){if(value.uncertain)throw Error('这份稿件的提交结果尚未确认，请先核对后再另存，避免重复提交。');await this.reload();return this.change(book=>{const d={...clone(value),id:uid(),created:now(),updated:now(),uncertain:false};book.drafts.push(d);book.activeId=d.id;});}
-    receipt(receipt,draftId){return this.change(book=>{
-      const current=book.drafts.find(d=>d.id===book.activeId);if(current.id!==draftId)throw Error('原稿已切换，回执已返回，请在记录中核对。');
-      if(receipt.repo.toLowerCase()!==current.repo.toLowerCase()||receipt.url!==`https://github.com/${receipt.repo}/issues/${receipt.number}`||!Number.isSafeInteger(receipt.number)||receipt.number<=0)throw Error('回执不匹配，已保留草稿。');
-      book.records=book.records.filter(r=>!(r.state==='submitted'&&r.repo.toLowerCase()===receipt.repo.toLowerCase()&&r.number===receipt.number));book.records.push({...receipt,state:'submitted',draftId});
-      book.drafts=book.drafts.filter(d=>d.id!==draftId);const d=fresh(receipt.repo);book.drafts.push(d);book.activeId=d.id;
-    });}
+    async recover(value){
+      if(value.uncertain)throw Error('这份稿件的提交结果尚未确认，请先核对后再另存，避免重复提交。');
+      await this.reload();
+      return this.change(book=>{
+        const d={...clone(value),id:uid(),created:now(),updated:now(),uncertain:false};
+        delete d.needsCopy;
+        book.drafts.push(d);book.activeId=d.id;
+      });
+    }
+    async receipt(receipt,draftId){
+      const current=this.current,revision=this.state.revision;
+      if(current.id!==draftId||receipt?.draftId!==draftId||typeof receipt.repo!=='string'||
+        receipt.repo.toLowerCase()!==current.repo.toLowerCase()||!Number.isSafeInteger(receipt.number)||receipt.number<=0||
+        receipt.url!==`https://github.com/${receipt.repo}/issues/${receipt.number}`||receipt.fingerprint!==await fingerprint(current)){
+        throw Error('回执与当前图文不匹配，已保留草稿。请确认本机服务已更新后核对。');
+      }
+      // Hashing is asynchronous. Re-check the version inside the same transaction as the delete.
+      return this.change(book=>{
+        if(book.revision!==revision||book.activeId!==draftId)throw Error('原稿已变动，本次回执未清稿。请在记录中核对。');
+        book.records=book.records.filter(r=>!(r.state==='submitted'&&r.repo.toLowerCase()===receipt.repo.toLowerCase()&&r.number===receipt.number));
+        book.records.push({...receipt,state:'submitted',draftId});
+        book.drafts=book.drafts.filter(d=>d.id!==draftId);
+        const d=fresh(receipt.repo);book.drafts.push(d);book.activeId=d.id;
+      });
+    }
     cache(repo,value){return this.change(book=>{book.history[repo.toLowerCase()]=clone(value);});}
     mergeDrafts(rows){return this.change(book=>{const ids=new Set(book.drafts.map(d=>d.id));if(rows.some(d=>ids.has(d.id)))throw Error('草稿已变化，请重新检查后导入。');const active=book.drafts.find(d=>d.id===book.activeId);book.drafts.push(...clone(rows));if(!meaningful(active)&&rows.length)book.activeId=rows[0].id;});}
     close(){this.db.close();}

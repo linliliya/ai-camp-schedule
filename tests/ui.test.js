@@ -88,6 +88,184 @@ test('logged out visitors do not fetch or render team data',async()=>{
  }finally{page.close();}
 });
 
+test('one weekly reminder, highlighted only on sharing days and no fetch',async()=>{
+ const page=await windowFor(server());
+ try{
+  const w=page.w,rows=[{weeks:[{type:'regular',n:3}],pos:0}];
+  w.fetch=()=>assert.fail('no remote material on dashboard');
+  for(let d=14;d<=20;d++){
+   const html=w.groupReminder(rows.concat(rows),new w.Date(2026,11,d));
+   assert.equal(html.match(/群分享提醒/g).length,1);
+   assert.equal(html.includes('aria-current'),d>=15&&d<=17);
+   assert.equal(html.includes('老带新'),d===16);
+   assert.equal((html.match(/openSharing\(/g)||[]).length,3);
+   assert.equal((html.match(/id="setup-entry-/g)||[]).length,3);
+  }
+  assert.equal(w.groupReminder([],new w.Date()),'');
+  w.localStorage.setItem(w.setupKey(3),'done');
+  const after=w.groupReminder(rows,new w.Date());
+  assert.doesNotMatch(after,/setup-entry-3/);
+  assert.match(after,/setup-entry-2/);
+  assert.match(after,/setup-entry-4/);
+  for(const day of [2,3,4]){
+   w.document.getElementById('agent-setup').dataset.day=day;
+   const text=w.setupText();
+   assert.match(text,new RegExp('每周'+'日一二三四五六'[day]+'北京时间 10:00'));
+   assert.doesNotMatch(text,/undefined|Muse/);
+   assert.ok(text.includes(['真实付费需求','减少重复劳动','SKILL.md'][day-2]));
+  }
+ }finally{page.close();}
+});
+
+test('both copy paths delegate one topic and QQ delivery to the personal agent without a second reminder',async()=>{
+ const backend=server(),page=await windowFor(backend);
+ try{
+  const w=page.w, el=id=>w.document.getElementById(id), guide=el('sharing-guide');
+  const doc=fs.readFileSync(path.join(root,'docs/group-curation.md'),'utf8').replaceAll('\r','');
+  w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+  w.fetch=()=>assert.fail('dashboard must not contact the agent or mailbox');
+  let copied='';
+  Object.defineProperty(w.navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
+  assert.equal(guide.querySelector('a').href,'https://mail.qq.com/');
+  const days=['周二','周三','周四'];
+  for(const [i,label] of days.entries()){
+   w.openSharing(i+2);
+   assert.equal(guide.querySelector('details').open,false);
+   await w.copySharing();
+   assert.equal(copied,guide.querySelector('pre').textContent);
+   assert.deepEqual(days.filter(d=>copied.includes(d)),[label]);
+   for(const phrase of ['查找素材和相关资料','mp.weixin.qq.com','原帖截图','可保存的图片附件','小红书','B 站','排除抖音','微信待复核','QQ 邮箱','不立即发信']){
+    assert.ok(copied.includes(phrase),phrase);
+   }
+   assert.doesNotMatch(copied,/试选|私人工作台|选稿工作台|对话里提醒|至少打开一个相关 GitHub|QQ 链接/);
+   const rules=copied.slice(copied.indexOf('你是粒粒学院')).split('\n\n');
+   for(const section of rules.slice(0,-1))if(!section.startsWith('使用我在'))assert.ok(doc.includes(section));
+   assert.ok(doc.includes(copied.slice(copied.indexOf('## 投递')).split('\n\n')[0]));
+   w.openSetup(i+2);
+   assert.equal(w.setupText(),copied);
+   assert.equal(el('agent-reminder-time').hidden,true);
+   el('want-reminder').click();
+   assert.equal(el('agent-reminder-time').hidden,false);
+   assert.match(w.setupText(),/10:30/);
+   el('want-email').click();
+   assert.match(w.setupText(),/不发送邮件/);
+   assert.doesNotMatch(w.setupText(),/## 投递|QQ 邮箱/);
+   el('agent-setup').close();
+   guide.close();
+  }
+  assert.ok(backend.calls.every(call=>call[0]==='schedule_snapshot'));
+ }finally{page.close();}
+});
+
+test('Monday common work uses original per-camp keys, keeps existing checks and leaves class announcements separate',async()=>{
+ const backend=server();
+ for(const [index,open_date] of ['2026-09-27','2026-11-01','2026-11-29','2027-01-03'].entries()){
+  await backend.rpc('save_schedule_camp',{p_program:'ai',p_term:index+3,p_open_date:open_date,p_skips:[],p_exam_week:6});
+ }
+ const page=await windowFor(backend);
+ try{
+  const w=page.w,cloud=w.__test.cloud;
+  const monday=new w.Date(2026,11,14);
+  function panel(date=monday){
+   const rows=cloud.state.camps.map(camp=>{
+    const weeks=w.campWeeks(camp);return {camp,weeks,pos:w.campPos(weeks,date)};
+   });
+   const el=w.document.createElement('div');
+   el.innerHTML=w.todaySection(rows,date);
+   return el;
+  }
+  function common(){return panel().querySelector('.td-shared');}
+  const check=button=>w.toggleDone(Number(button.getAttribute('onclick').match(/\d+/)[0]));
+  const existing='camp-1|week-12|1|直播答疑文档同步到群公告的答疑文档文件夹';
+  await cloud.setTask(existing,true);
+  assert.equal(common().querySelectorAll('.task').length,3);
+  assert.equal(panel().querySelectorAll('.td-grid .task').length,8);
+  assert.equal([...panel().querySelectorAll('.td-grid .task-title-action')].filter(el=>el.textContent==='核对考试意向并标记延期学员').length,1);
+  assert.equal(panel().querySelectorAll('.td-grid .td-block').length,3);
+  assert.match(panel().querySelector('.td-grid').textContent,/发送毕业作品/);
+  assert.equal(panel().querySelectorAll('.td-scopes button').length,8);
+  const batch=[...common().querySelectorAll('.task')].find(row=>row.textContent.includes('开始整理上周作业批改'));
+  assert.deepEqual([...batch.querySelectorAll('.td-scopes button')].map(b=>b.textContent),['第3期','第5期']);
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'mixed');
+  await check(common().querySelector('.ckb'));
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'true');
+  assert.equal(cloud.state.tasks[existing].version,1);
+  assert.deepEqual(Object.keys(cloud.state.tasks).map(key=>key.split('|')[1]),['week-12','week-7','week-3']);
+  await check(common().querySelector('.td-scopes button'));
+  assert.equal(cloud.state.tasks[existing].completed,false);
+  assert.equal(common().querySelectorAll('.td-scopes button[aria-pressed=true]').length,2);
+  const tue=panel(w.addD(monday,1));
+  assert.equal(tue.querySelectorAll('.td-shared .task-late').length,3);
+  for(const [i,topic] of ['变现灵感','工作提效','Skill 与新模型'].entries()){
+   const el=panel(w.addD(monday,i+1));
+   const sharing=[...el.querySelectorAll('.td-shared .task-title-action')].filter(b=>b.textContent==='群分享 · '+topic);
+   assert.equal(sharing.length,1);
+   assert.doesNotMatch(el.querySelector('.td-grid')?.textContent||'',/群分享 ·/);
+  }
+  assert.doesNotMatch(tue.querySelector('.td-grid').textContent,/朋友圈/);
+  await check(common().querySelector('.ckb'));
+  await check(common().querySelector('.ckb'));
+  assert.equal(common().querySelector('.ckb').getAttribute('aria-pressed'),'false');
+ }finally{page.close();}
+});
+
+test('shared checklist stops on conflict, refreshes partial results and never touches the next camp',async()=>{
+ const backend=server();
+ for(let i=1;i<=3;i++)await backend.rpc('save_schedule_camp',{p_program:'ai',p_term:i,p_open_date:'2030-01-06',p_skips:[]});
+ const page=await windowFor(backend);
+ try{
+  const cloud=page.w.__test.cloud;
+  const key='week-2|1|发布朋友圈 ①';
+  await backend.rpc('set_schedule_task',{p_camp_id:'camp-2',p_task_key:key,p_version:0,p_completed:false});
+  await assert.rejects(cloud.setTasks([1,2,3].map(i=>'camp-'+i+'|'+key),true),/其他人/);
+  assert.equal(cloud.state.tasks['camp-1|'+key].completed,true);
+  assert.equal(cloud.state.tasks['camp-2|'+key].completed,false);
+  assert.equal(cloud.state.tasks['camp-3|'+key],undefined);
+  assert.equal(cloud.state.busy,false);
+ }finally{page.close();}
+});
+
+
+test('local prompt comparison is read-only, cloud library is gated and week numbers ignore padding',async()=>{
+ const entry={id:'w4',title:'求职助手',label:'第04周',body:'# 练习'};
+ for(const local of [true,false]){
+  const dom=new JSDOM(fs.readFileSync(path.join(root,'index.html'),'utf8'),{
+   url:local?'http://127.0.0.1:8902/':'https://internal.aurange.cn/ai-camp-schedule/',runScripts:'outside-only'
+  });
+  const w=dom.window, el=id=>w.document.getElementById(id);
+  try{
+   w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+   w.HTMLDialogElement.prototype.close=function(){this.open=false;};
+   let calls=0, reads=0, rows=[];
+   w.fetch=async()=>{reads++;return {ok:true,json:async()=>[entry]};};
+   const cloud={state:{phase:'login'},rpc:async name=>{
+    calls++;assert.equal(name,'read_schedule_prompt_library');return rows;
+   }};
+   w.eval(fs.readFileSync(path.join(root,'prompt-library.js'),'utf8'));
+   await w.PromptLibrary.open(cloud);
+   assert.equal(calls,0);
+   assert.equal(el('prompt-library').open,local);
+   w.PromptLibrary.close();
+   cloud.state.phase='ready';
+   await w.PromptLibrary.open(cloud);await tick();
+   assert.match(el('prompt-feedback').textContent,/为空/);
+   w.PromptLibrary.close();
+   rows=[entry];
+   await w.PromptLibrary.open(cloud);await tick();
+   assert.equal(calls,2);assert.equal(reads,local?3:0);
+   assert.match(el('prompt-feedback').textContent,local?/与团队云端一致/:/团队云端 · 共 1 份/);
+   assert.equal(el('prompt-results').children.length,1);
+   assert.doesNotMatch(el('prompt-results').textContent,/群选稿|变现灵感/);
+   el('prompt-search').value='第4周';
+   el('prompt-search').dispatchEvent(new w.Event('input'));
+   el('prompt-results').querySelector('button').click();
+   assert.equal(el('prompt-body').textContent,entry.body);
+  }finally{w.close();}
+ }
+});
+
+
 async function createCamp(backend,skips=[]){
  const result=await backend.rpc('save_schedule_camp',{p_program:'ai',p_id:null,p_term:1,p_open_date:'2030-01-06',p_skips:skips});
  return result.data;
@@ -136,6 +314,112 @@ test('graduation extends to week thirteen with a flexible ceremony time and pres
   today.innerHTML=w.todaySection([{camp:{term:1},weeks,pos:weeks.indexOf(closing)}],closing.sun);
   assert.ok(today.textContent.indexOf('结营典礼直播')<today.textContent.indexOf('各小队代表进行毕业作品展示'));
   assert.ok(today.textContent.indexOf('各小队代表进行毕业作品展示')<today.textContent.indexOf('群发优惠券与推广返现说明'));
+ }finally{page.close();}
+});
+
+test('exam practice replaces routine homework but leaves previous grading and both graduation submissions intact',async()=>{
+ const backend=server(),camp=await createCamp(backend),page=await windowFor(backend);
+ try{
+  const w=page.w;
+  for(let examWeek=1;examWeek<=12;examWeek++){
+   const weeks=w.campWeeks({term:1,openDate:'2026-09-27',skips:[],examWeek});
+   const due=weeks.flatMap(week=>w.weekTasks(week).map(task=>({week,task,key:w.taskKey(week,task)})));
+   const reviews=due.filter(({task})=>task.t.includes('打卡评论区'));
+   const assigned=Array.from({length:12},(_,i)=>i+1).filter(n=>n!==examWeek||n===12);
+   assert.deepEqual(copy(reviews.map(({week})=>week.n)),assigned.map(n=>n+1));
+   assert.deepEqual(copy(due.filter(({task})=>task.t==='提醒本周作业提交截止').map(({week})=>week.n)),assigned);
+   assert.deepEqual(copy(due.filter(({task})=>task.t==='开始整理上周作业批改'||task.id==='closing-homework-12-collect').map(({week})=>week.n)),assigned.map(n=>n+1));
+   const exam=weeks.find(week=>week.n===examWeek);
+   const examScripts=w.weekTasks(exam).flatMap(task=>w.scriptsForTask(exam,task).map(row=>row.id));
+   assert.ok(examScripts.includes('exam-practice')&&examScripts.includes('course-exam'));
+   assert.ok(!examScripts.includes('homework')&&!examScripts.includes('homework-sunday'));
+   assert.equal(examScripts.includes('homework-graduation'),examWeek===12);
+   assert.ok(reviews.every(({task})=>task.day===3&&task.time==='周三晚上前'));
+   assert.equal(new Set(due.map(item=>item.key)).size,due.length);
+   const last=reviews.at(-1);
+   assert.equal(last.key,'week-12|3|closing-homework-12-review');
+   assert.equal(w.fmtS(w.taskDueDate(last.week,last.task)),'12/23');
+   assert.equal(due.find(t=>t.task.id==='closing-homework-12-collect').task.day,1);
+   const homework=due.find(t=>t.key==='week-12|0|提醒本周作业提交截止');
+   assert.equal(w.fmtS(w.taskDueDate(homework.week,homework.task)),'12/20');
+   assert.equal(w.scriptsForTask(homework.week,homework.task)[0].id,'homework-graduation');
+   assert.ok(!due.some(t=>t.week.n===12&&t.task.t.includes('Top 5')));
+  }
+  await w.__test.cloud.setTask(camp.id+'|week-12|3|批改完上周作业，发送到学员打卡评论区',true);
+  showPhase(w,1,'week-13');
+  const review=[...w.document.querySelectorAll('#camp-1 .task')].find(el=>el.textContent.includes('批改第12周作业'));
+  assert.equal(review.querySelector('.ckb').getAttribute('aria-pressed'),'false');
+ }finally{page.close();}
+});
+
+test('closing messages follow address verification for the same camp only',async()=>{
+ const backend=server(),camp=await createCamp(backend);
+ const another=(await backend.rpc('save_schedule_camp',{p_program:camp.program,p_term:2,p_open_date:camp.open_date,p_skips:[]})).data;
+ const page=await windowFor(backend);
+ try{
+  const w=page.w,cloud=w.__test.cloud, list=cloud.state.camps;
+  const weeks=w.campWeeks(list[0]),closing=weeks.find(p=>p.n===13),tuesday=w.addD(closing.mon,1);
+  const panel=date=>{
+   const el=w.document.createElement('div');
+   el.innerHTML=w.todaySection(list.map(camp=>({camp,weeks,pos:w.campPos(weeks,date)})),date);
+   return el;
+  };
+  const follow=date=>[...panel(date).querySelectorAll('.followsec .task')].filter(el=>el.textContent.includes('逐一私信 Top 5'));
+  const verify=camp.id+'|week-12|2|closing-top5-addresses',dm=camp.id+'|week-12|2|closing-top5-confirm';
+  const checkbox=()=>{
+    showPhase(w,1,'week-13');
+    return [...w.document.querySelectorAll('#camp-1 .task')].find(el=>el.textContent.includes('逐一私信 Top 5')).querySelector('.ckb');
+  };
+  await cloud.setTask(camp.id+'|week-12|5|逐一私信 Top 5 收集奖品寄送信息',true);
+  await cloud.setTask(camp.id+'|week-12|3|统计冠军队伍和 Top 5 成员名单',true);
+  const wed=w.addD(tuesday,1),thu=w.addD(wed,1);
+  const realToday=w.beijingToday;
+  let now=wed;
+  w.beijingToday=instant=>instant?realToday(instant):now;
+  const review=camp.id+'|week-12|3|closing-homework-12-review',growth=camp.id+'|week-12|2|closing-final-growth';
+  const box=pattern=>[...panel(wed).querySelectorAll('.td-block:first-child .task')].find(row=>pattern.test(row.querySelector('.task-title-action').textContent)).querySelector('.ckb');
+  assert.doesNotMatch(panel(tuesday).textContent,/统计最终成长值|收齐并核对 Top 5/);
+  assert.match(panel(wed).querySelector('.td-block').textContent,/批改第12周作业.*作业和精选.*统计最终成长值.*收齐并核对 Top 5/s);
+  assert.match(panel(wed).querySelector('.td-block').textContent,/今天.*批改第12周作业.*本周逾期未完成.*整理第12周作业/s);
+  assert.ok(box(/统计最终成长值/).disabled&&box(/收齐并核对/).disabled);
+  assert.ok(!box(/截止收集毕业作品/).disabled);
+  assert.equal(follow(tuesday).length,0);
+  assert.equal(checkbox().disabled,true);
+  await cloud.setTask(review,true);
+  assert.ok(!box(/统计最终成长值/).disabled&&box(/收齐并核对/).disabled);
+  await cloud.setTask(growth,true);
+  assert.ok(!box(/收齐并核对/).disabled);
+  await cloud.setTask(verify,true);
+  const early=checkbox();
+  assert.equal(early.disabled,true);
+  assert.match(early.title,/结营周周四/);
+  await w.toggleDone(Number(early.getAttribute('onclick').match(/\d+/)[0]));
+  assert.equal(cloud.state.tasks[dm],undefined);
+  assert.equal(follow(closing.mon).length,0);
+  assert.equal(follow(wed).length,0);
+  now=thu;
+  assert.equal(checkbox().disabled,false);
+  assert.equal(follow(thu).length,1);
+  assert.match(follow(thu)[0].querySelector('.follow-camp').textContent,/第1期/);
+  assert.equal(follow(w.addD(closing.sun,1)).length,1);
+  await cloud.setTask(review,false);
+  assert.equal(follow(thu).length,0);
+  assert.ok(!box(/统计最终成长值/).disabled,'completed rows can still be undone');
+  await cloud.setTask(review,true);
+  await cloud.setTask(verify,false);
+  assert.equal(follow(thu).length,0);
+  assert.equal(checkbox().disabled,true);
+  await cloud.setTask(verify,true);
+  await cloud.setTask(dm,true);
+  assert.equal(follow(thu).length,0);
+  now=wed;
+  assert.equal(checkbox().disabled,false,'an earlier completion can be undone even before Thursday');
+  now=thu;
+  await cloud.setTask(another.id+'|week-12|2|closing-top5-addresses',true);
+  assert.equal(follow(thu).length,0);
+  await cloud.setTask(another.id+'|week-12|3|closing-homework-12-review',true);
+  await cloud.setTask(another.id+'|week-12|2|closing-final-growth',true);
+  assert.match(follow(thu)[0].querySelector('.follow-camp').textContent,/第2期/);
  }finally{page.close();}
 });
 
@@ -295,14 +579,16 @@ test('preparation starts one calendar month before opening and preserves teachin
   for(const [open,start] of [['2030-01-06','2029-12-06'],['2028-03-31','2028-02-29'],['2027-03-31','2027-02-28'],['2030-06-03','2030-05-03']]){
    const weeks=w.campWeeks({term:1,openDate:open,skips:[]}),prep=weeks[0],opening=weeks[1];
    assert.equal(prep.key,'prep');assert.equal(+prep.mon,+w.parseD(start));
-   assert.equal(opening.key,'open');assert.equal(opening.mon.getDay(),1);
+   assert.equal(opening.key,'open');assert.equal(opening.sun.getDay(),0);
+   assert.equal(+opening.mon,Math.min(+w.addD(opening.sun,-6),+w.addD(w.parseD(open),-2)));
    assert.equal(+prep.sun,+w.addD(opening.mon,-1));
    assert.equal(w.campPos(weeks,w.addD(prep.mon,-1)),-1);
    assert.equal(w.campPos(weeks,prep.mon),0);
    assert.equal(w.campPos(weeks,prep.sun),0);
    assert.equal(w.campPos(weeks,opening.mon),1);
    const first=weeks.find(week=>week.n===1);
-   assert.equal(+first.mon,+w.addD(opening.mon,7));
+   assert.equal(+first.mon,+w.addD(opening.sun,1));
+   assert.equal(w.dayDiff(w.parseD(open),first.mon),7-((w.parseD(open).getDay()+6)%7));
    assert.equal(w.campPos(weeks,first.mon),weeks.indexOf(first));
    assert.equal(w.campPos(weeks,w.addD(weeks.at(-1).sun,1)),weeks.length);
   }
@@ -355,10 +641,13 @@ test('preparation follow-ups use their due dates, opening cutoffs and stable key
   assert.match(today(due).textContent,/建群前逐一私信学员/);
   assert.match(today(w.addD(due,6)).textContent,/建群前逐一私信学员/);
   assert.doesNotMatch(today(prep.openDate).textContent,/建群前逐一私信学员|把开营前企微自动回复同步给同事/);
-  const week12=weeks.find(week=>week.n===12);
-  const prize=w.weekTasks(week12).find(task=>task.t.includes('Top 5 收集'));
-  assert.equal(prize.day,5);
-  assert.ok(w.taskDueDate(week12,prize)<weeks.find(week=>week.n===13).mon);
+  const closing=weeks.find(week=>week.n===13);
+  for(const id of ['closing-final-growth','closing-top5-addresses']){
+   const task=w.weekTasks(closing).find(task=>task.id===id);
+   assert.equal(task.day,3);
+   assert.equal(task.idDay,2,'preserve the existing cloud key');
+   assert.equal(task.time,id==='closing-final-growth'?'批改后':'周三截止');
+  }
   showPhase(w,1,'open');
   assert.equal([...w.document.querySelectorAll('#camp-1 .task-t')].some(el=>titles.some(title=>el.textContent.includes(title))),false,'preparation tasks are not duplicated in opening week');
   showPhase(w,1,'week-1');
@@ -379,16 +668,17 @@ test('exam workflow follows teaching weeks and certificates remain pending only 
   w.setView(1,weeks.indexOf(week(5)));assert.ok(task('联系考试老师预约本期考试'));
   w.setView(1,weeks.indexOf(week(6)));
   assert.match(task('发布本期工信部证书报考信息收集问卷').closest('.daygrp').textContent,/周五 2\/22/);
+  const deadline=task('提醒报考学员交齐信息和证件资料');
+  assert.match(deadline.closest('.daygrp').querySelector('.day-hdr').textContent,/周日 2\/24/);
+  assert.equal(deadline.querySelector('.task-time'),null,'other batches never inherit December cutoff times');
   const exam=week(7);assert.equal(w.fmtS(exam.mon),'3/4');assert.equal(exam.type,'exam');
   w.setView(1,weeks.indexOf(exam));
-  const deadline=task('提醒报考信息填写截止');
-  assert.match(deadline.closest('.daygrp').querySelector('.day-hdr').textContent,/周一 3\/4/);
-  assert.equal(deadline.querySelector('.task-time').textContent,'12:00');
-  const transfer=task('向考试工作人员移交本期报名信息');
-  assert.match(transfer.closest('.daygrp').querySelector('.day-hdr').textContent,/周二 3\/5/);
-  assert.equal(transfer.querySelector('.task-time').textContent,'12:00前');
-  assert.match(task('提醒报考学员完成实名认证').closest('.daygrp').querySelector('.day-hdr').textContent,/周四 3\/7/);
-  assert.match(task('核对本期考试日期与场次，发送考前提醒').textContent,/本期预约/);
+  const transfer=task('核对参试名单，统一报送一个压缩包');
+  assert.match(transfer.closest('.daygrp').querySelector('.day-hdr').textContent,/周一 3\/4/);
+  assert.equal(transfer.querySelector('.task-time'),null);
+  assert.equal(task('提醒报考学员完成实名认证'),undefined);
+  assert.match(task('提醒已报名学员查询考试信息').closest('.daygrp').querySelector('.day-hdr').textContent,/周五 3\/8/);
+  assert.match(task('核对本期考试日期与场次，发送考前提醒').textContent,/个人查询结果/);
   const cert=w.weekTasks(exam).find(item=>item.follow && /考试证书/.test(item.t));
   assert.ok(cert);assert.equal(cert.day,0);
   const today=(date,pos)=>{
@@ -407,6 +697,268 @@ test('exam workflow follows teaching weeks and certificates remain pending only 
   await w.__test.cloud.setTask(camp.id+'|'+w.taskKey(exam,cert),true);
   assert.doesNotMatch(today(w.addD(weeks.at(-1).sun,7),weeks.length).textContent,/跟进考试证书/,'completion removes the followup');
  }finally{page.close();}
+});
+
+function mockDialogs(w) {
+ for(const dialog of w.document.querySelectorAll('dialog')){
+  dialog.showModal=()=>{dialog.open=true;};
+  dialog.close=()=>{dialog.open=false;dialog.dispatchEvent(new w.Event('close'));};
+ }
+}
+test('Beijing business days, exam tasks and opening offsets agree on all seven weekdays',async t=>{
+ const page=await windowFor(server()),w=page.w;
+ t.after(page.close);
+ assert.equal(w.fmtS(w.beijingToday(new w.Date('2026-12-15T15:59:59Z'))),'12/15');
+ assert.equal(w.fmtS(w.beijingToday(new w.Date('2026-12-15T16:00:00Z'))),'12/16');
+ const seenKeys=new Set();
+ for(let day=14;day<=20;day++){
+  const weeks=w.campWeeks({term:1,openDate:'2026-12-'+day,examWeek:1});
+  const open=weeks[1],items=w.weekTasks(open);
+  assert.equal(w.fmtS(weeks[2].mon),'12/21');
+  for(const task of items.filter(it=>it.daysBeforeOpen!=null)){
+   assert.equal(w.fmtS(w.taskDueDate(open,task)),`12/${day-task.daysBeforeOpen}`);
+   assert.equal(w.campPos(weeks,w.taskDueDate(open,task)),1);
+   seenKeys.add(w.taskKey(open,task));
+  }
+  const friday=items.find(task=>task.t.includes('报考信息收集问卷'));
+  assert.equal(w.fmtS(w.taskDueDate(open,friday)),'12/18','exam Friday is independent of the opening day');
+  const today=w.document.createElement('div');
+  today.innerHTML=w.todaySection([{camp:{term:1},weeks,pos:1}],open.openDate);
+  assert.match(today.querySelector('.td-grid').textContent,/开营典礼直播/);
+  const detail=w.document.createElement('div');
+  detail.innerHTML=w.weekPanel(1,weeks,1,1,open.openDate);
+  assert.equal(detail.querySelector('.is-today .day-hdr').textContent,`周${'日一二三四五六'[open.openDate.getDay()]} 12/${day}今天`);
+  assert.match(detail.querySelector('.is-today').textContent,/开营典礼直播/);
+  assert.doesNotMatch(detail.textContent,/undefined/);
+ }
+ assert.equal(seenKeys.size,7,'rescheduling preserves the seven existing keys');
+ const [prep]=w.campWeeks({term:1,openDate:'2027-01-03'});
+ const source=w.taskNoteText({w:prep,task:w.weekTasks(prep).find(task=>task.daysBeforeOpen===7),term:1});
+ assert.match(source,/2026年12月27日/);
+ assert.doesNotMatch(source,/全周任务|12月3日/);
+});
+test('all-week actions surface separately, rehearsal stays current through Saturday',async t=>{
+ const page=await windowFor(server()),w=page.w;
+ t.after(page.close);
+ const camp={term:1,openDate:'2026-09-27',examWeek:6,skips:[3]},weeks=w.campWeeks(camp);
+ const today=date=>{
+  const el=w.document.createElement('div');
+  el.innerHTML=w.todaySection([{camp,weeks,pos:w.campPos(weeks,date)}],date);
+  return el;
+ };
+ const first=today(weeks.find(phase=>phase.n===1).mon).querySelector('.td-grid');
+ assert.match(first.textContent,/本周要办.*邀请答疑讲师.*核对本期成长值/s);
+ assert.doesNotMatch(first.textContent,/日常：新购/);
+ assert.match(today(weeks.find(phase=>phase.n===4).sun).textContent,/预约本期考试/);
+ const closing=weeks.at(-1);
+ for(const days of [2,1,0]){
+  const date=w.addD(closing.sun,-days);
+  const rows=today(date).querySelectorAll('.td-grid .task');
+  const target=[...rows].filter(row=>row.querySelector('.task-title-action').textContent.includes('组织嘉宾彩排'));
+  assert.equal(target.length,1);
+  assert.equal(!!target[0].querySelector('.task-late'),days===0);
+  if(days===0)assert.match(target[0].querySelector('.task-late').textContent,/周六/);
+ }
+});
+test('missed closing checks and completed tracking remain recoverable on ended camp cards after reload',async t=>{
+ const db=server();
+ const saved=(await db.rpc('save_schedule_camp',{p_program:'ai',p_term:1,p_open_date:'2021-09-26',p_skips:[],p_exam_week:6})).data;
+ const id=key=>saved.id+'|'+key;
+ let page=await windowFor(db),w=page.w;
+ t.after(()=>page.close());
+ const camp=w.__test.cloud.state.camps[0];
+ const matchingDM=()=>[...w.document.querySelectorAll('.followsec .task-title-action')].some(el=>el.textContent.includes('逐一私信 Top 5'));
+ await w.__test.cloud.setTask(id('week-12|3|closing-homework-12-review'),true);
+ await w.__test.cloud.setTask(id('week-12|2|closing-final-growth'),true);
+ assert.equal(matchingDM(),false);
+ const btn=w.document.querySelector('#camp-1 .review-closing');
+ assert.equal(btn.textContent,'查看结营周');
+ w.setView(1,w.campWeeks(camp).length-1);
+ const address=[...w.document.querySelectorAll('#camp-1 .wkpanel .task')].find(el=>el.querySelector('.task-title-action').textContent.includes('收齐并核对 Top 5'));
+ const click=button=>w.toggleDone(Number(button.getAttribute('onclick').match(/\d+/)[0]));
+ assert.ok(!address.querySelector('.ckb').disabled);
+ await click(address.querySelector('.ckb'));
+ assert.equal(matchingDM(),true);
+ const history=w.trackingTasks(camp).map(({w:week,task})=>({key:id(w.taskKey(week,task)),title:task.t}));
+ for(const {key} of history)await w.__test.cloud.setTask(key,true);
+ page.close();
+ page=await windowFor(db);w=page.w;
+ for(const {key,title} of history){
+  const row=[...w.document.querySelectorAll('#camp-1 .follow-history .task')].find(el=>el.textContent.includes(title));
+  assert.ok(row);
+  await click(row.querySelector('.ckb'));
+  assert.equal(w.__test.cloud.state.tasks[key].completed,false);
+  assert.ok(w.document.querySelector('.followsec').textContent.includes(title));
+ }
+});
+test('December IITC dates follow the batch while coursework and closing follow the teaching weeks',async t=>{
+ const page=await windowFor(server()),w=page.w;t.after(page.close);
+ const prefix='exam-2026-12-';
+ const collect=camp=>w.campWeeks(camp).flatMap(week=>w.weekTasks(week).map(task=>({
+  week,task,key:w.taskKey(week,task),date:w.fmtS(w.taskDueDate(week,task))
+ })));
+ const main={term:4,openDate:'2026-11-01',skips:[],examWeek:6};
+ const previous={...main,term:3,openDate:'2026-09-27'};
+ const batch=rows=>rows.filter(({task})=>task.id?.startsWith(prefix));
+ for(const examWeek of [1,6,7,8,12])for(const skips of [[],[7],[8]]){
+  const rows=collect({...main,examWeek,skips});
+  assert.equal(new Set(rows.map(row=>row.key)).size,rows.length);
+  assert.equal(rows.find(row=>row.task.id==='exam-practice').week.n,examWeek);
+  assert.ok(!rows.some(row=>['exam-registration','exam-handoff','exam-query'].includes(row.task.id)));
+  const dates=Object.fromEntries(batch(rows).map(row=>[row.task.id.slice(prefix.length),row.date]));
+  assert.deepEqual(dates,{registration:'12/18',deadline:'12/20',handoff:'12/21',query:'12/25',prepare:'12/25'});
+  const deadline=rows.find(row=>row.task.id===prefix+'deadline'),handoff=rows.find(row=>row.task.id===prefix+'handoff');
+  assert.equal(deadline.task.time,'23:59');assert.equal(handoff.task.time,'12:00前');
+  assert.equal(w.scriptsForTask(handoff.week,handoff.task).length,0);
+  if(skips.includes(7))assert.equal(deadline.week.type,'rest');
+  if(skips.includes(8))assert.equal(handoff.week.type,'rest');
+ }
+ const rows=collect(previous);
+ assert.deepEqual(copy(batch(rows).map(row=>[row.task.id.slice(prefix.length),row.date,row.week.n])),
+  [['supplement','12/18',12],['deadline','12/20',12],['query','12/25',13]]);
+ assert.ok(rows.some(row=>row.task.id==='closing-homework-12-review'));
+ assert.ok(rows.some(row=>row.week.n===12&&row.task.skipExam&&row.date==='12/20'));
+ const earlier=rows.find(row=>row.task.id==='exam-registration'&&row.week.n<12);
+ assert.ok(earlier);assert.equal(w.scriptsForTask(earlier.week,earlier.task).length,0);
+ for(const overrides of [{term:5},{openDate:'2027-11-01'},{openDate:'2026-12-20'},{term:3,openDate:'2026-09-20'}])
+  assert.equal(batch(collect({...main,...overrides})).length,0);
+});
+test('December IITC messages stay with the correct group in tasks, search and favorites until Shanghai cutoffs',async t=>{
+ const db=server(),prefix='exam-2026-12-';
+ for(const [p_term,p_open_date] of [[3,'2026-09-27'],[4,'2026-11-01'],[5,'2026-11-29']])
+  await db.rpc('save_schedule_camp',{p_program:'ai',p_term,p_open_date,p_skips:[],p_exam_week:6});
+ const page=await windowFor(db),w=page.w;t.after(page.close);mockDialogs(w);
+ const lookup=()=>w.allScriptsForActiveTask().filter(row=>row.id.startsWith(prefix));
+ const results=()=>w.document.querySelector('#script-results').textContent;
+ for(const [term,key,role,other] of [[4,'week-7','registration','第三期群补报通知'],[3,'week-12','supplement','第四期群报名通知'],[5,'week-3']]){
+  showPhase(w,term,key);
+  const buttons=[...w.document.querySelectorAll('#camp-'+term+' .wkpanel .task-title-action')];
+  const target=buttons.find(el=>role?el.textContent.includes('12 月 IITC'):el.textContent==='群发课程及打卡提醒，同步私信学员');
+  assert.ok(target);w.openTaskDetail(Number(target.getAttribute('onclick').match(/\d+/)[0]));w.openTaskScripts();
+  const rows=lookup();
+  const generic=w.allScriptsForActiveTask().filter(row=>['exam-registration','exam-supplement','exam-deadline','exam-query'].includes(row.id));
+  if(!role){assert.equal(rows.length,0);assert.equal(generic.length,4);w.closeTaskScripts();w.closeTaskDetail();continue;}
+  assert.equal(generic.length,0);
+  assert.deepEqual(copy(rows.map(row=>row.id)),[role,'deadline','query'].map(id=>prefix+id));
+  assert.ok(results().includes(rows[0].title));
+  w.toggleScriptFavorite(0);w.setScriptMode('favorites');
+  assert.ok(results().includes(rows[0].title));assert.ok(!results().includes(other));
+  w.setScriptMode('all');w.document.querySelector('#script-search').value='报名';w.filterScriptMenu();
+  const titles=[...w.document.querySelectorAll('#script-results summary')].map(el=>el.firstChild.textContent);
+  assert.ok(!titles.includes('本期群报名通知')&&!titles.includes('上一期群补报通知'));
+  assert.ok(results().includes(rows[0].title));assert.ok(!results().includes(other));
+  for(const row of rows){
+   const notice=iso=>w.scriptNotice(row,new w.Date(iso));
+   if(row.id===prefix+'query'){
+    assert.match(notice('2026-12-24T15:59:59Z'),/预览/);
+    assert.equal(notice('2026-12-24T16:00:00Z'),'');
+    assert.equal(notice('2026-12-25T15:59:59Z'),'');
+    assert.match(notice('2026-12-25T16:00:00Z'),/过期/);
+   }else{
+    assert.equal(notice('2026-12-20T15:58:59Z'),'');
+    assert.match(notice('2026-12-20T15:59:00Z'),/过期/);
+   }
+  }
+  w.closeTaskScripts();w.closeTaskDetail();
+ }
+});
+test('questionnaire timing changes at Shanghai Saturday 14:00 and closing Wednesday 23:59',async t=>{
+ const db=server();
+ await db.rpc('save_schedule_camp',{p_program:'ai',p_term:1,p_open_date:'2026-09-27',p_skips:[],p_exam_week:6});
+ const page=await windowFor(db),w=page.w;
+ t.after(page.close);mockDialogs(w);
+ const weeks=w.campWeeks(w.__test.cloud.state.camps[0]);
+ const phase=weeks.find(it=>it.n===11),tasks=w.weekTasks(phase);
+ for(const task of tasks.filter(it=>it.t==='提醒本周作业截止时间' || it.t.startsWith('日常：督学'))){
+  for(const [iso,id] of [['2026-12-12T05:59:59Z','homework'],['2026-12-12T06:00:00Z','homework-only'],['2026-12-13T15:59:59Z','homework-only']]){
+   const rows=w.scriptsForTask(phase,task,new w.Date(iso));
+   assert.equal(rows[0].id,id);
+   assert.equal(rows.filter(row=>row.id.startsWith('homework')).length,1);
+   if(id==='homework-only')assert.doesNotMatch(rows[0].body,/问卷|答疑讲师/);
+  }
+ }
+ const question={id:'question-collect',contextWeek:phase};
+ assert.equal(w.scriptNotice(question,new w.Date('2026-12-12T05:59:59Z')),'');
+ assert.match(w.scriptNotice(question,new w.Date('2026-12-12T06:00:00Z')),/过期/);
+ const closing=weeks.at(-1);
+ const portal={id:'graduation-wednesday',contextWeek:closing};
+ showPhase(w,1,'week-13');
+ const task=[...w.document.querySelectorAll('#camp-1 .wkpanel .task-title-action')].find(el=>el.textContent==='截止收集毕业作品与展示意愿');
+ w.openTaskDetail(Number(task.getAttribute('onclick').match(/\d+/)[0]));
+ assert.equal(w.scriptNotice(portal,new w.Date('2026-12-23T15:58:59Z')),'');
+ assert.match(w.scriptNotice(portal,new w.Date('2026-12-23T15:59:00Z')),/过期/);
+ assert.match(w.scriptNotice({id:'homework-graduation',contextWeek:weeks.at(-2)},new w.Date('2026-12-21T09:00:00Z')),/作业页已截止/);
+ w.closeTaskDetail();
+});
+test('copy at the graduation deadline requires review and does not silently replace the clipboard',async t=>{
+ const db=server();
+ await db.rpc('save_schedule_camp',{p_program:'ai',p_term:1,p_open_date:'2026-09-27',p_skips:[],p_exam_week:6});
+ const page=await windowFor(db),w=page.w;
+ t.after(page.close);mockDialogs(w);
+ const RealDate=w.Date, clipboard=[];
+ let instant='2026-12-23T15:58:59Z';
+ w.Date=class extends RealDate{constructor(...args){super(...(args.length?args:[instant]));}};
+ Object.defineProperty(w.navigator,'clipboard',{value:{writeText:async body=>clipboard.push(body)}});
+ showPhase(w,1,'week-13');
+ const open=pattern=>{
+  const task=[...w.document.querySelectorAll('#camp-1 .wkpanel .task-title-action')].find(el=>pattern.test(el.textContent));
+  w.openTaskDetail(Number(task.getAttribute('onclick').match(/\d+/)[0]));
+  w.openTaskScripts();
+ };
+ const select=selector=>w.document.querySelector('#script-results '+selector);
+ open(/截止收集毕业作品/);
+ assert.match(select('.script-copy').textContent,/1 项待填/);
+ instant='2026-12-23T15:59:00Z';
+ await w.copyTaskScript(0);
+ assert.deepEqual(clipboard,[]);
+ assert.match(select('.script-copy-feedback').textContent,/本次未复制/);
+ assert.match(select('.script-timing').textContent,/已过期/);
+ select('.script-fields input').value='https://example.test/form';
+ w.updateScriptPreview(0);
+ assert.equal(select('.script-copy').textContent,'仅复制供核对');
+ await w.copyTaskScript(0);
+ assert.equal(clipboard.length,1);
+ assert.doesNotMatch(clipboard[0],/供核对|已过期/);
+ assert.equal(select('.script-copy-feedback').textContent,'已复制，仅供核对。');
+ w.closeTaskDetail();
+ const cloud=w.__test.cloud,camp=cloud.state.camps[0];
+ for(const key of ['3|closing-homework-12-review','2|closing-final-growth','2|closing-top5-addresses']){
+  await cloud.setTask(camp.id+'|week-12|'+key,true);
+ }
+ open(/逐一私信 Top 5/);
+ assert.match(select('.script-timing').textContent,/仅供预览.*周四/);
+ assert.equal(select('.script-copy').textContent,'仅复制供核对');
+ instant='2026-12-23T16:00:00Z';
+ w.refreshScriptTime();
+ assert.ok(select('.script-timing').hidden);
+ assert.match(select('.script-copy').textContent,/复制话术/);
+ w.closeTaskDetail();
+});
+test('a renamed camp cannot transfer an open script or private draft link to a different camp reusing its number',async t=>{
+ const db=server(),saved=await createCamp(db),page=await windowFor(db),w=page.w;
+ t.after(page.close);mockDialogs(w);
+ const q=selector=>w.document.querySelector(selector);
+ const open=()=>{
+  showPhase(w,1,'week-12');
+  const task=[...w.document.querySelectorAll('#camp-1 .wkpanel .task-title-action')].find(el=>el.textContent==='提醒本周作业提交截止');
+  w.openTaskDetail(Number(task.getAttribute('onclick').match(/\d+/)[0]));
+  assert.match(q('.task-detail-description').textContent,/作业页.*周日24:00.*小队毕业问卷.*周三23:59/);
+  w.openTaskScripts();
+ };
+ open();
+ const input=q('.script-fields input');
+ input.value='https://example.invalid/previous';w.updateScriptPreview(0);
+ await w.__test.cloud.setTask(saved.id+'|week-11|2|group-share-2',true);
+ assert.equal(q('.script-fields input').value,input.value);
+ await db.rpc('save_schedule_camp',{p_program:'ai',p_id:saved.id,p_version:1,p_term:8,p_open_date:saved.open_date,p_skips:[]});
+ await createCamp(db);
+ await w.__test.cloud.refresh();
+ assert.ok(!q('#task-detail').open&&!q('#task-scripts-menu').open);
+ assert.equal(q('#script-results').childElementCount,0);
+ open();
+ assert.equal(q('.script-fields input').value,'');
+ assert.doesNotMatch(q('.script-body').textContent,/example\.invalid/);
+ w.closeTaskDetail();
 });
 
 test('long term tracking uses ceremony anniversaries outside the timeline and persists completion',async()=>{
@@ -474,8 +1026,10 @@ test('each camp can edit its exam week and keeps course notices and saved exam t
   assert.equal(weeks[weeks.indexOf(exam)-1].key,'rest-6');
   assert.ok(w.weekTasks(weeks.find(p=>p.n===4)).some(t=>/联系考试老师/.test(t.t)));
   assert.ok(w.weekTasks(weeks.find(p=>p.n===5)).some(t=>/发布本期工信部/.test(t.t)));
-  const identity=w.weekTasks(exam).find(t=>/提醒报考学员完成实名认证/.test(t.t));
-  assert.equal(w.taskKey(exam,identity),key);
+  const query=w.weekTasks(exam).find(t=>t.id==='exam-query');
+  assert.equal(w.taskKey(exam,query),'week-7|5|exam-query');
+  assert.ok(!weeks.some(week=>w.weekTasks(week).some(t=>w.taskKey(week,t)===key)));
+  assert.equal(second.w.__test.cloud.state.tasks[camp.id+'|'+w.taskKey(exam,query)],undefined);
   assert.equal(second.w.__test.cloud.state.tasks[camp.id+'|'+key].completed,true);
   const later=w.campWeeks({...saved,examWeek:7});
   assert.equal(later.find(p=>p.n===6).courseScript,'course-w7');

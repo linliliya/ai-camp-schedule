@@ -44,8 +44,9 @@ class ReminderScheduler(private val context: Context) {
             notifications.cancelAll()
             return
         }
-        val next = ReminderPlan(repo.engine).next(repo.store.snapshot(), repo.store.settings(), Instant.now(),
-            repo.store.custom(), repo.store.delivered().keys, repo.store.batch())
+        val snapshot = repo.store.snapshot()
+        val next = ReminderPlan(repo.engine).next(snapshot, repo.store.settings(), Instant.now(),
+            repo.store.custom(snapshot), repo.store.processed(), repo.store.batch())
         repo.store.batch(next)
         if (next != null) {
             val operation = pending(next.at)
@@ -63,31 +64,34 @@ class ReminderScheduler(private val context: Context) {
 
     fun deliverAndRebuild(scheduledAt: Long) = synchronized(lock) {
         try {
-            val batch = repo.store.batch() ?: return@synchronized
-            val now = System.currentTimeMillis()
-            if (batch.at != scheduledAt || now < batch.at - 1000 || now - batch.at > 3_600_000) return@synchronized
-            if (repo.store.session() == null || !repo.store.settings().enabled || repo.store.demo()) return@synchronized
-            val snapshot = repo.store.snapshot()
-            val all = repo.engine.allTasks(snapshot).associateBy { it.id }
-            val already = repo.store.delivered().keys
-            for (event in batch.events.filterNot { it.id in already }) {
-                if (event.summary) {
-                    val date = Instant.ofEpochMilli(event.at).atZone(BUSINESS_ZONE).toLocalDate()
-                    val tasks = ReminderPlan(repo.engine).summaryTasks(snapshot, date)
-                    if (tasks.isNotEmpty()) post(200, "今日有 ${tasks.size} 项待办", tasks.take(8).joinToString("\n") {
-                        "第${it.camp.term}期 · ${it.template.title}"
-                    } + if (tasks.size > 8) "\n打开应用查看全部" else "", "", SUMMARY_CHANNEL)
-                } else {
-                    val task = all[event.taskId] ?: continue
-                    if (!repo.engine.complete(snapshot, task)) {
-                        val time = task.template.time.takeIf { it.isNotEmpty() }?.let { "$it · " }.orEmpty()
-                        post(event.taskId.hashCode() and 0x7fffffff, "第${task.camp.term}期 · ${task.template.title}",
-                            time + task.template.description.ifEmpty { "点击查看任务与相关资料" }, task.id, TASK_CHANNEL)
-                    }
-                }
-            }
-            repo.store.markDelivered(batch.events, now)
+            synchronized(repo.store) { deliver(scheduledAt) }
         } finally { rebuildLocked() }
+    }
+
+    private fun deliver(scheduledAt: Long) {
+        val batch = repo.store.batch() ?: return
+        val now = System.currentTimeMillis()
+        if (batch.at != scheduledAt || now < batch.at - 1000 || now - batch.at > 3_600_000) return
+        val settings = repo.store.settings()
+        if (repo.store.session() == null || !settings.enabled || repo.store.demo()) return
+        val snapshot = repo.store.snapshot()
+        val plan = ReminderPlan(repo.engine)
+        val all by lazy { repo.engine.allTasks(snapshot).associateBy { it.id } }
+        val result = plan.dispatch(batch, snapshot, settings, repo.store.custom(snapshot), repo.store.processed()) { event ->
+            if (event.summary) {
+                val date = Instant.ofEpochMilli(event.at).atZone(BUSINESS_ZONE).toLocalDate()
+                val tasks = plan.summaryTasks(snapshot, date)
+                post(200, "今日有 ${tasks.size} 项待办", tasks.take(8).joinToString("\n") {
+                    "第${it.camp.term}期 · ${it.template.title}"
+                } + if (tasks.size > 8) "\n打开应用查看全部" else "", "", SUMMARY_CHANNEL)
+            } else {
+                val task = all.getValue(event.taskId)
+                val time = task.template.time.takeIf { it.isNotEmpty() }?.let { "$it · " }.orEmpty()
+                post(event.taskId.hashCode() and 0x7fffffff, "第${task.camp.term}期 · ${task.template.title}",
+                    time + task.template.description.ifEmpty { "点击查看任务与相关资料" }, task.id, TASK_CHANNEL)
+            }
+        }
+        repo.store.recordOutcome(result, now)
     }
     private fun post(id: Int, title: String, body: String, taskId: String, channel: String): Boolean {
         channels()

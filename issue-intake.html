@@ -4,6 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer"><title>提交 Issue · 营期日程</title>
   <link rel="stylesheet" href="issue-intake.css">
+  <script src="issue-intake.js" defer></script>
   <script src="issue-rich-store.js" defer></script>
   <script src="assets/issue-editor.js" defer></script>
 </head>
@@ -17,7 +18,7 @@
         <p id="connection-state" class="connection-state" role="status">正在连接本机 GitHub…</p>
         <details id="repository-settings" open><summary>更换仓库</summary>
         <label for="issue-repo">你的 GitHub 仓库</label><div class="repo-row"><input id="issue-repo" autocomplete="off" spellcheck="false" placeholder="账号/仓库名，或粘贴仓库链接"><button type="button" id="save-repo" class="button secondary">保存仓库</button></div>
-        <p class="field-hint">使用自己有权限的仓库。还没有？<a href="https://github.com/new" target="_blank" rel="noopener noreferrer">去 GitHub 新建私有仓库</a></p>
+        <p class="field-hint">请选择本人拥有、已开启 Issues 且未归档的私有仓库。<a href="https://github.com/new" target="_blank" rel="noopener noreferrer">去 GitHub 新建私有仓库</a></p>
         </details>
       </section>
       <section class="writing" aria-labelledby="writing-title"><div class="section-heading"><h2 id="writing-title">记录内容</h2><span id="draft-status" role="status">草稿保存在本机</span></div>
@@ -37,7 +38,19 @@
     </form>
     <div class="aftercare"><p>周三统一整理，飞书同步后移至「已完成」。</p><button id="clear-draft" class="text-button" type="button">已提交或不再需要？清空本机草稿</button></div>
     <dialog id="confirm-clear"><h2>清空当前草稿？</h2><p>只清除当前稿的文字和本机图片，其他草稿与 GitHub 记录会保留。结果不确定时请先核对，避免重复记录。</p><div class="actions"><button id="cancel-clear" class="button secondary" type="button">保留草稿</button><button id="confirm-clear-button" class="button danger" type="button">清空草稿</button></div></dialog>
-    <dialog id="draft-library" class="library-dialog"><div class="section-heading"><h2>本机草稿</h2><button type="button" id="close-drafts" class="text-button">返回</button></div><p>草稿只保存在当前浏览器，切换前会先保存当前输入。备份包含文字和原图，请妥善保管。</p><button type="button" id="new-draft" class="button primary">存下这条，再记一条</button><div class="history-actions" style="margin-top:14px;flex-wrap:wrap"><button id="export-drafts" class="button secondary" type="button">导出图文草稿</button><button id="import-drafts" class="button secondary" type="button">导入备份</button><input id="archive-file" type="file" accept="application/json,.json" hidden></div><div id="draft-list" class="library-list"></div><p id="draft-library-notice" role="status" hidden></p></dialog>
+    <dialog id="draft-library" class="library-dialog">
+      <div class="section-heading"><h2>本机草稿</h2><button type="button" id="close-drafts" class="text-button">返回</button></div>
+      <p>草稿只保存在当前浏览器，切换前会先保存当前输入。备份包含文字和原图，请妥善保管。</p>
+      <button type="button" id="new-draft" class="button primary">存下这条，再记一条</button>
+      <div class="history-actions" style="margin-top:14px;flex-wrap:wrap">
+        <button id="export-drafts" class="button secondary" type="button">导出图文草稿</button>
+        <button id="import-drafts" class="button secondary" type="button">导入备份</button>
+        <input id="archive-file" type="file" accept="application/json,.json" hidden>
+      </div>
+      <p id="draft-library-notice" role="status" style="white-space:pre-line;overflow-wrap:anywhere" hidden></p>
+      <div id="archive-downloads" class="history-actions" style="flex-wrap:wrap"></div>
+      <div id="draft-list" class="library-list"></div>
+    </dialog>
     <dialog id="record-library" class="library-dialog"><div class="section-heading"><h2>提交记录</h2><button type="button" id="close-records" class="text-button">返回</button></div><p><strong id="records-repo"></strong><br>飞书同步进度以看板为准。</p><div class="history-actions"><button id="refresh-records" type="button" class="button secondary">刷新</button><a id="all-records" class="text-button" target="_blank" rel="noopener noreferrer">在 GitHub 查看 ↗</a></div><p id="record-state" role="status"></p><div id="record-list" class="library-list"></div><button id="more-records" type="button" class="button secondary" hidden>加载更多</button><details id="old-records"><summary>旧版跳转 / 关联记录</summary><p>仅为本浏览器留下的线索，未核实是否已提交。</p><div id="old-record-list" class="library-list"></div></details><p id="record-library-notice" role="status" hidden></p></dialog>
     <dialog id="link-dialog"><h2>插入链接</h2><label for="link-url">链接地址</label><input id="link-url" type="url" placeholder="https://"><div class="actions"><button type="button" id="cancel-link" class="button secondary">取消</button><button type="button" id="save-link" class="button primary">插入</button></div><p id="link-error" role="status"></p></dialog>
   </main>

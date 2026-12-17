@@ -46,19 +46,21 @@
     } catch (_) { warning = '本机旧勾选记录无法直接读取，原始数据仍保留在浏览器中。'; }
     return { local, shared: parseShare(hash), done, warning };
   }
-  function errorOf(error) {
+  function errorOf(error, status) {
     if (error && error.scheduleError) return error;
     const raw = String(error && error.message || error || '');
     const code = String(error && error.code || '');
     let kind = 'network', message = '暂时无法连接云端。没有确认保存成功，请刷新后核对。';
-    if (/schedule_conflict/.test(raw)) { kind = 'conflict'; message = '这条记录已被其他人修改或删除。已重新读取团队排期，请核对后再操作。'; }
-    else if (code === '42501' || /schedule_members_only/.test(raw)) { kind = 'member'; message = '这个账号还不是运营团队成员，请联系现有成员添加权限。'; }
+    status = status ?? error?.status;
+    if (/Invalid login credentials/i.test(raw)) { kind = 'auth'; message = '邮箱或密码不正确。'; }
+    else if (/Email not confirmed/i.test(raw)) { kind = 'auth'; message = '请先完成邮箱验证。'; }
+    else if (status === 401) { kind = 'auth'; message = '登录已过期，请重新登录。'; }
+    else if (status === 403 || code === '42501' || /schedule_members_only/.test(raw)) { kind = 'member'; message = '这个账号没有排期访问权限，请联系管理员。'; }
+    else if (/schedule_conflict/.test(raw)) { kind = 'conflict'; message = '这条记录已被其他人修改或删除。'; }
     else if (['PGRST202', '42P01', '42883'].includes(code)) { kind = 'setup'; message = '云端排期服务尚未就绪，请联系管理员。'; }
     else if (code === '23505') { kind = 'duplicate'; message = '团队排期中已经有这个期数，请刷新后查看。'; }
     else if (/^22|^235/.test(code)) { kind = 'invalid'; message = '排期内容格式不正确，请检查期数、日期和休息周。'; }
-    else if (/Invalid login credentials/i.test(raw)) { kind = 'auth'; message = '邮箱或密码不正确。'; }
-    else if (/Email not confirmed/i.test(raw)) { kind = 'auth'; message = '请先完成邮箱验证。'; }
-    else if (code === 'PGRST301' || /JWT expired|refresh token|session missing/i.test(raw)) { kind = 'auth'; message = '登录已过期，请重新登录。'; }
+    else if (['PGRST301','PGRST303'].includes(code) || /JWT expired|refresh token|session missing/i.test(raw)) { kind = 'auth'; message = '登录已过期，请重新登录。'; }
     const result = new Error(message);
     result.code = kind; result.scheduleError = true;
     return result;
@@ -68,53 +70,88 @@
     constructor(client, program, onChange) {
       if (!['ai', 'crawler'].includes(program)) throw new Error('Unknown schedule program');
       this.client = client; this.program = program; this.onChange = onChange || (() => {});
-      this.epoch = 0; this.readSequence = 0;
+      this.epoch = 0; this.readSequence = 0; this.authSequence = 0;
       this.state = { phase: 'loading', user: null, camps: [], tasks: {}, busy: false, online: false, realtime: false, lastSync: null, error: '' };
     }
     emit() { this.onChange(this.state); }
     async rpc(name, params = {}) {
+      const epoch = this.epoch;
       try {
         const result = await this.client.rpc(name, { p_program: this.program, ...params });
-        if (result.error) throw result.error;
+        if (result.error) throw errorOf(result.error,result.status);
+        if (epoch !== this.epoch) throw errorOf('session missing');
         return result.data;
-      } catch (error) { throw errorOf(error); }
+      } catch (error) {
+        const e = errorOf(error);
+        // 任何端点明确拒绝身份时，立即清除这次登录的数据。不要等下一次读取。
+        if (epoch === this.epoch && this.state.user && ['auth','member'].includes(e.code)) {
+          this.resetSession(e.code === 'auth' ? null : this.state.user, e.message);
+        }
+        throw e;
+      }
     }
     async start() {
-      this.auth = this.client.auth.onAuthStateChange((_event, session) => {
-        setTimeout(() => { if (!this.stopped) this.setSession(session); }, 0);
+      const epoch = this.epoch, initialSequence = this.authSequence;
+      this.auth = this.client.auth.onAuthStateChange((event, session) => {
+        if (event === 'TOKEN_REFRESHED' && this.state.phase === 'login') return;
+        const sequence = ++this.authSequence;
+        setTimeout(() => { if (!this.stopped && sequence === this.authSequence) this.setSession(session); }, 0);
       });
-      const epoch = this.epoch;
       try {
         const { data, error } = await this.client.auth.getSession();
         if (error) throw error;
-        if (epoch === this.epoch) await this.setSession(data.session);
+        if (epoch === this.epoch && initialSequence === this.authSequence) await this.setSession(data.session);
       } catch (error) {
-        if (epoch === this.epoch) { this.state.phase = 'login'; this.state.error = errorOf(error).message; this.emit(); }
+        if (epoch === this.epoch && initialSequence === this.authSequence) this.resetSession(null,errorOf(error).message);
       }
     }
     disconnect() {
       clearInterval(this.timer); clearTimeout(this.debounce);
+      this.timer = null; this.reading = null; this.writing = false;
       if (this.channel) { this.client.removeChannel(this.channel); this.channel = null; }
+    }
+    resetSession(user, error = '') {
+      this.epoch++; this.authSequence++; this.disconnect();
+      const phase = !user ? 'login' : error ? 'blocked' : 'loading';
+      this.state = { phase, user: user || null, camps: [], tasks: {}, busy: false, online: false, realtime: false, lastSync: null, error };
+      this.emit();
     }
     async setSession(session, force = false) {
       const user = session && session.user;
-      if (!force && user && this.state.user && user.id === this.state.user.id) return;
-      this.epoch++; this.readSequence++; this.disconnect();
-      this.state = { phase: user ? 'loading' : 'login', user: user || null, camps: [], tasks: {}, busy: false, online: false, realtime: false, lastSync: null, error: '' };
-      this.emit();
+      if (this.stopped || (!force && (user ? user.id === this.state.user?.id : this.state.phase === 'login'))) return;
+      this.resetSession(user);
       if (!user) return;
       const epoch = this.epoch;
       await this.refresh();
-      if (epoch !== this.epoch) return;
-      this.timer = setInterval(() => this.refresh(), 15000);
+      if (epoch === this.epoch) this.watch();
+    }
+    watch() {
+      if (this.timer || this.stopped || !this.state.user) return;
+      const epoch = this.epoch;
+      let ticks = 0;
+      this.timer = setInterval(() => {
+        if (epoch === this.epoch && (!this.hidden || ++ticks % 4 === 0)) this.refresh();
+      }, 15000);
       if (this.timer.unref) this.timer.unref();
       this.subscribe();
+    }
+    setHidden(hidden) {
+      this.hidden = hidden;
+      if (!hidden) return this.refresh();
+    }
+    markOffline() {
+      if (this.state.phase !== 'ready') return;
+      // 断网前发出的请求即使迟到成功，也不能把旧快照重新切回可编辑状态。
+      this.readSequence++;
+      this.state.online = false;
+      this.emit();
     }
     subscribe() {
       const epoch = this.epoch;
       const refresh = () => {
+        if (epoch !== this.epoch || this.hidden) return;
         clearTimeout(this.debounce);
-        this.debounce = setTimeout(() => { if (epoch === this.epoch) this.refresh(); }, 150);
+        this.debounce = setTimeout(() => { if (epoch === this.epoch && !this.hidden) this.refresh(); }, 150);
       };
       this.channel = this.client.channel('schedule-' + this.program + '-' + epoch)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'schedule_camps', filter: 'program=eq.' + this.program }, refresh)
@@ -125,43 +162,63 @@
           if (status === 'SUBSCRIBED') refresh();
         });
     }
-    async refresh() {
-      if (!this.state.user || this.state.busy) return false;
-      const epoch = this.epoch, sequence = ++this.readSequence;
+    refresh() {
+      if (this.stopped || !this.state.user || this.writing) return Promise.resolve(false);
+      // 同一会话只读一次。期间的轮询和实时通知合并成一次补读，先让本次结果生效。
+      const pending = this.reading;
+      if (pending) {
+        pending.next ??= pending.promise.then(() => pending.epoch === this.epoch && this.refresh());
+        return pending.next;
+      }
+      const read = this.reading = { epoch: this.epoch };
+      read.promise = this.readSnapshot(read.epoch, this.readSequence).finally(() => {
+        if (this.reading === read) this.reading = null;
+      });
+      return read.promise;
+    }
+    async readSnapshot(epoch, sequence) {
       try {
         const snapshot = await this.rpc('schedule_snapshot');
         if (epoch !== this.epoch || sequence !== this.readSequence) return false;
         const camps = snapshot.camps.map(c => ({ ...normalizeCamp({ ...c, openDate: c.open_date }), id: c.id, version: c.version, updatedAt: c.updated_at }));
         const tasks = {};
         for (const task of snapshot.tasks) tasks[task.camp_id + '|' + task.task_key] = task;
+        const reconnecting = this.state.phase === 'blocked';
         Object.assign(this.state, { camps, tasks, phase: 'ready', online: true, lastSync: new Date(), error: '' });
+        if (reconnecting) this.watch();
         this.emit(); return true;
       } catch (error) {
         if (epoch !== this.epoch || sequence !== this.readSequence) return false;
         const e = errorOf(error);
-        if (['member', 'auth', 'setup'].includes(e.code)) {
-          this.state.camps = []; this.state.tasks = {}; this.state.phase = e.code === 'auth' ? 'login' : 'blocked';
+        if (e.code === 'setup') {
+          this.state.camps = []; this.state.tasks = {}; this.state.phase = 'blocked';
         } else if (this.state.phase !== 'ready') this.state.phase = 'blocked';
-        this.state.error = e.message; this.state.online = false; this.emit(); return false;
+        this.state.error = e.code === 'network' ? '暂时无法读取团队排期，请稍后重试。' : e.message;
+        this.state.online = false; this.emit(); return false;
       }
     }
     async mutate(name, params) {
+      return this.runWrite(() => this.rpc(name, params));
+    }
+    async runWrite(write) {
       if (this.state.phase !== 'ready' || !this.state.online || this.state.busy) throw errorOf(new Error('not ready'));
       const epoch = this.epoch;
-      this.state.busy = true; this.readSequence++; this.emit();
-      try {
-        const result = await this.rpc(name, params);
-        if (epoch !== this.epoch) throw errorOf({ message: 'session missing' });
-        this.state.busy = false;
-        await this.refresh();
-        return result;
-      } catch (error) {
-        if (epoch === this.epoch) {
-          this.state.busy = false;
-          await this.refresh();
-        }
-        throw error;
+      this.writing = this.state.busy = true; this.readSequence++; this.emit();
+      let result, failure;
+      try { result = await write(epoch); }
+      catch (error) { failure = error; }
+      if (epoch !== this.epoch) throw failure || errorOf('session missing');
+      // 回读结束前保持按钮不可用，防止用户用上一次的版本再次提交。
+      this.writing = false;
+      const refreshed = await this.refresh();
+      if (epoch !== this.epoch) throw failure || errorOf('session missing');
+      this.state.busy = false; this.emit();
+      if (failure) {
+        if (failure.code === 'conflict') failure.message += refreshed
+          ? '已读取最新排期，请核对后再操作。' : '暂时无法读取最新排期，请恢复连接后核对。';
+        throw failure;
       }
+      return result;
     }
     save(camp, original) {
       const value = normalizeCamp(camp);
@@ -174,22 +231,38 @@
       });
     }
     remove(camp) { return this.mutate('delete_schedule_camp', { p_id: camp.id, p_version: camp.version }); }
-    setTask(id, completed) {
+    taskParams(id, completed) {
       const divider = id.indexOf('|');
       if (divider < 0) throw new Error('Invalid task ID');
       const task = this.state.tasks[id];
-      return this.mutate('set_schedule_task', { p_camp_id: id.slice(0, divider), p_task_key: id.slice(divider + 1), p_version: task ? task.version : 0, p_completed: completed });
+      return { p_camp_id: id.slice(0, divider), p_task_key: id.slice(divider + 1), p_version: task ? task.version : 0, p_completed: completed };
+    }
+    setTask(id, completed) {
+      return this.mutate('set_schedule_task', this.taskParams(id, completed));
+    }
+    setTasks(ids, completed) {
+      // 一次捕获版本，按原有接口逐条保存。冲突时停止并刷新已保存的部分。
+      const changes = ids.map(id => this.taskParams(id, completed));
+      return this.runWrite(async epoch => {
+        for (const [index, params] of changes.entries()) {
+          if (epoch !== this.epoch) throw errorOf({ message:'session missing' });
+          try { await this.rpc('set_schedule_task', params); }
+          catch (error) { error.savedCount = index; throw error; }
+        }
+      });
     }
     importCamps(entries) { return this.mutate('import_schedule_camps', { p_camps: entries }); }
     async signIn(email, password) {
+      const epoch = this.epoch;
       const { data, error } = await this.client.auth.signInWithPassword({ email: email.trim(), password });
+      if (epoch !== this.epoch) return;
       if (error) throw errorOf(error);
       await this.setSession(data.session, true);
     }
     async signOut() {
-      const { error } = await this.client.auth.signOut({ scope: 'local' });
       await this.setSession(null);
-      if (error) throw errorOf(error);
+      const { error } = await this.client.auth.signOut({ scope: 'local' });
+      if (error) throw new Error('本页已清空，但没有确认账号退出成功。请恢复连接后重试退出。');
     }
     stop() { this.stopped = true; this.epoch++; this.disconnect(); if (this.auth) this.auth.data.subscription.unsubscribe(); }
   }

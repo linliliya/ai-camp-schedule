@@ -28,6 +28,9 @@ data class IssueUiState(val loaded: Boolean = false, val session: GitHubSession?
                         val historyChecked: String = "") {
     val hasSavedContent get() = draft.hasContent || drafts.any { it.hasContent }
     fun failed(error: GitHubProblem) = copy(notice = error.message.orEmpty(), activationRequired = error.activationRequired)
+    fun switchDestination(repo: GitHubRepo?, draft: IssueDraft, session: GitHubSession? = this.session) =
+        copy(session = session, repo = repo, draft = draft, receipt = null, records = emptyList(),
+            historyChecked = "", historyError = "", nextHistoryPage = 1)
 }
 
 class IssueCaptureViewModel(application: Application) : AndroidViewModel(application) {
@@ -39,19 +42,18 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
         viewModelScope.launch {
             val loaded = withContext(Dispatchers.IO) { runCatching {
                 val book = store.notebook()
-                IssueUiState(true, store.session(), store.repo(), draft = book.active, receipt = store.receipt(), drafts = book.saved)
+                val session = store.session()
+                val repo = store.repo()
+                IssueUiState(true, session, repo, draft = book.active,
+                    receipt = book.receiptFor(session, repo, store.receipt()), drafts = book.saved)
             } }
             mutable.value = loaded.getOrElse { IssueUiState(loaded = false, notice = "旧草稿读取失败，未覆盖原文件。请先检查手机存储。") }
             if (mutable.value.loaded) updateLibrary()
         }
     }
     private fun updateLibrary() {
-        val book = store.notebook(); val state = mutable.value
-        val binding = if (state.repo != null && state.session != null) GitHubIssueClient.binding(state.session, state.repo) else ""
-        val rows = if (binding.isEmpty()) emptyList() else book.records.filter {
-            it.repository.equals(state.repo?.fullName, true) && (it.binding == binding || it.binding.isEmpty())
-        }.sortedByDescending { it.created }
-        mutable.update { it.copy(drafts = book.saved, records = rows) }
+        val book = store.notebook()
+        mutable.update { it.copy(drafts = book.saved, records = book.recordsFor(it.session, it.repo)) }
     }
     private fun showDraft(draft: IssueDraft, notice: String = "") {
         mutable.update { it.copy(draft = draft, receipt = null, notice = notice) }; updateLibrary()
@@ -85,8 +87,8 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
             destination?.let(store::repo)
             store.selectDraft(id)
         }
-        mutable.update { it.copy(repo = destination, historyChecked = "", nextHistoryPage = 1) }
-        showDraft(draft)
+        mutable.update { it.switchDestination(destination, draft) }
+        updateLibrary()
     }
     fun history(reset: Boolean = true) {
         val state = mutable.value
@@ -173,12 +175,14 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
                         System.currentTimeMillis() / 1000 + value.optLong("expires_in", 3600), me.getLong("id").toString(), me.getString("login"))
                     val draft = mutable.value.draft
                     if ((mutable.value.drafts + draft).any { it.hasContent && it.binding.isNotEmpty() && !it.binding.startsWith(session.userId + ":") }) throw GitHubProblem("有草稿属于原账号，请先处理草稿后再更换账号。")
-                    val target = mutable.value.repo?.takeIf { it.owner.equals(session.login, true) }
-                    val boundDraft = if (target == null) draft.copy(binding = "") else draft
+                    val target = mutable.value.repo?.takeIf { it.owner.equals(session.login, true) &&
+                        mutable.value.session?.userId == session.userId }
+                    val boundDraft = if (target == null && !draft.hasContent) draft.copy(binding = "", repository = "") else draft
                     withContext(Dispatchers.IO) { store.session(session); if (target == null) store.clearRepo(); store.draft(boundDraft, true) }
-                    mutable.update { it.copy(session = session, repo = target, draft = boundDraft, repositories = emptyList(), userCode = "", verificationUrl = "", notice = "已连接 ${session.login}，请选择自己的仓库。") }
+                    mutable.update { it.switchDestination(target, boundDraft, session).copy(repositories = emptyList(), userCode = "", verificationUrl = "", notice = "已连接 ${session.login}，请选择自己的仓库。") }
+                    updateLibrary()
                     val repos = withContext(Dispatchers.IO) { api.repositories(session.login) }
-                    mutable.update { it.copy(repositories = repos) }; updateLibrary(); return@job
+                    mutable.update { it.copy(repositories = repos) }; return@job
                 }
                 else -> throw GitHubProblem("GitHub 授权暂未完成，请重新连接。")
             }
@@ -193,12 +197,9 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
     }
     fun install(open: (String) -> Unit) = job { open(app().installUrl) }
     fun choose(repo: GitHubRepo) = job {
-        val old = mutable.value.repo; val draft = mutable.value.draft; val session = mutable.value.session!!
-        if (old?.id != repo.id && draft.hasContent && draft.binding.isNotEmpty()) throw GitHubProblem("请先提交或清空草稿，再更换仓库。")
-        check(repo.owner.equals(session.login, true)) { "请选择自己的仓库。" }
-        val bound = draft.copy(binding = GitHubIssueClient.binding(session, repo), repository = repo.fullName)
+        val bound = mutable.value.draft.forDestination(mutable.value.session!!, repo)
         withContext(Dispatchers.IO) { store.repo(repo); store.draft(bound, true) }
-        mutable.update { it.copy(repo = repo, draft = bound, notice = "提交到 ${repo.fullName}", historyChecked = "", nextHistoryPage = 1) }; updateLibrary()
+        mutable.update { it.switchDestination(repo, bound).copy(notice = "提交到 ${repo.fullName}") }; updateLibrary()
     }
     fun signOut() = job {
         check(!mutable.value.hasSavedContent) { "请先提交或清空全部未提交草稿，再更换账号。" }
@@ -262,7 +263,7 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
         GitHubIssueClient.validate(draft)
         val repo = mutable.value.repo ?: throw GitHubProblem("请先选择提交仓库。")
         val api = client(); val session = mutable.value.session!!
-        check(draft.binding.isEmpty() || draft.binding == GitHubIssueClient.binding(session, repo)) { "草稿属于其他仓库，请先核对配置。" }
+        draft = draft.forDestination(session, repo)
         if (draft.uncertain) {
             mutable.update { it.copy(progress = "正在核对 GitHub 提交结果…") }
             val found = withContext(Dispatchers.IO) { api.find(repo, draft) }
@@ -271,7 +272,6 @@ class IssueCaptureViewModel(application: Application) : AndroidViewModel(applica
             withContext(Dispatchers.IO) { store.draft(draft, true) }
             mutable.update { it.copy(draft = draft, notice = "完整核对后未找到这条记录。你可以再次点击提交。") }; return@job
         }
-        draft = draft.copy(binding = GitHubIssueClient.binding(session, repo), repository = repo.fullName)
         withContext(Dispatchers.IO) { store.draft(draft, true) }; mutable.update { it.copy(draft = draft) }
         for ((index, image) in draft.images.withIndex()) {
             mutable.update { it.copy(progress = "正在上传图片 ${index + 1}/${draft.images.size}…") }

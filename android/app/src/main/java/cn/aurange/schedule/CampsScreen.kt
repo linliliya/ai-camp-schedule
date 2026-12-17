@@ -52,7 +52,11 @@ import androidx.compose.ui.unit.sp
     val phase = camp?.let { phases.firstOrNull { p -> p.key == selectedPhase } ?: engine.current(it, state.today)
         ?: if (state.today < phases.first().start) phases.first() else phases.last() }
     val tasks = remember(camp, phase) { if (camp != null && phase != null) engine.tasks(camp, phase) else emptyList() }
-    val done = tasks.count { engine.complete(state.displaySnapshot, it) }
+    val snapshot = state.displaySnapshot
+    val done = tasks.count { engine.complete(snapshot, it) }
+    val history = remember(snapshot, camp) { if (camp == null) emptyList() else engine.completedFollowUps(snapshot, camp) }
+    var showHistory by rememberSaveable(camp?.id, history.isEmpty()) { mutableStateOf(false) }
+    val dayGroups = remember(tasks) { tasksByDate(tasks) }
     val progress by animateFloatAsState(if (tasks.isEmpty()) 0f else done.toFloat() / tasks.size, tween(250), label = "camp-progress")
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 60.dp, bottom = floatingContentBottom()),
@@ -103,7 +107,7 @@ import androidx.compose.ui.unit.sp
                         }
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("考试安排在第 ${camp.examWeek} 周", modifier = Modifier.weight(1f), color = Muted, fontSize = 12.sp)
+                        Text("第 ${camp.examWeek} 周备考和随堂练习", modifier = Modifier.weight(1f), color = Muted, fontSize = 12.sp)
                         TextButton(onClick = { editingCamp = camp; showCampSheet = true },
                             enabled = state.online && !state.demo && !state.busy) { Text("编辑营期") }
                     }
@@ -114,7 +118,22 @@ import androidx.compose.ui.unit.sp
                         Text("本阶段完成", fontSize = 12.sp, color = Muted)
                         Text("$done / ${tasks.size}", fontSize = 12.sp, color = phaseColor(phase.type), fontWeight = FontWeight.SemiBold)
                     }
+                    if (history.isNotEmpty()) TextButton(onClick = { showHistory = !showHistory }) {
+                        Text(if (showHistory) "返回本阶段安排" else "查看本期已完成的跟进 · ${history.size} 项")
+                    }
                 }
+            }
+            if (showHistory && history.isNotEmpty()) {
+                item {
+                    Text("按计划日期排列，点击勾选可恢复为未完成", color = Muted, fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 12.dp))
+                }
+                itemsIndexed(history, key = { _, task -> "history:${task.id}" }) { index, task ->
+                    TaskCard(task.forCard(state, history = true), true, state.canToggle(task), false,
+                        { onTask(task) }, { onComplete(task) }, saving = task.id in state.pendingCompletions,
+                        firstInGroup = index == 0, lastInGroup = index == history.lastIndex)
+                }
+                return@LazyColumn
             }
             item {
                 val phaseIndex = phases.indexOf(phase).coerceAtLeast(0)
@@ -130,17 +149,15 @@ import androidx.compose.ui.unit.sp
                     }
                 }
             }
-            for (day in listOf("all", "1", "2", "3", "4", "5", "6", "0")) {
-                val dayTasks = tasks.filter { it.template.day == day }
-                if (dayTasks.isEmpty()) continue
+            for ((day, dayTasks) in dayGroups) {
                 item(key = "${camp.id}-${phase.key}-$day-label") {
-                    val label = if (day == "all") "全周 / 日常" else dayTasks.first().date.let { it.format(weekDay) + " · " + it.format(shortDate) }
+                    val label = if (day == null) "全周 / 日常" else day.format(weekDay) + " · " + day.format(shortDate)
                     Box(Modifier.padding(top = 16.dp, bottom = 10.dp)) {
                         SectionTitle(label) { Text("${dayTasks.size} 项", fontSize = 12.sp, color = Muted) }
                     }
                 }
                 itemsIndexed(dayTasks, key = { _, task -> "camp:${task.id}" }) { index, task ->
-                    TaskCard(task, engine.complete(state.displaySnapshot, task), state.online && !state.busy && !state.demo && task.id !in state.pendingCompletions,
+                    TaskCard(task.forCard(state), engine.complete(snapshot, task), state.canToggle(task),
                         isOverdue(task, state.today), { onTask(task) }, { onComplete(task) }, saving = task.id in state.pendingCompletions,
                         firstInGroup = index == 0, lastInGroup = index == dayTasks.lastIndex)
                 }

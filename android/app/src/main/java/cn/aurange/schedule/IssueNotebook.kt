@@ -7,9 +7,28 @@ import java.time.Instant
 data class IssueRecord(val number: Int, val url: String, val title: String, val created: String,
                        val repository: String, val binding: String, val remoteState: String = "")
 data class IssuePage(val entries: List<IssueRecord>, val nextPage: Int?)
+fun IssueDraft.canUse(session: GitHubSession?, repo: GitHubRepo): Boolean =
+    session != null && repo.owner.equals(session.login, true) &&
+        (!hasContent || binding.isEmpty() || binding == GitHubIssueClient.binding(session, repo))
+fun IssueDraft.forDestination(session: GitHubSession, repo: GitHubRepo): IssueDraft {
+    check(canUse(session, repo)) { "请核对草稿所属账号和仓库，或先把当前草稿另存。" }
+    return copy(binding = GitHubIssueClient.binding(session, repo), repository = repo.fullName)
+}
 data class IssueNotebook(val activeId: String, val drafts: List<IssueDraft>, val records: List<IssueRecord> = emptyList()) {
     val active get() = drafts.single { it.id == activeId }
     val saved get() = drafts.filter { it.hasContent }.sortedByDescending { it.updated }
+    fun recordsFor(session: GitHubSession?, repo: GitHubRepo?): List<IssueRecord> {
+        if (session == null || repo == null || !session.login.equals(repo.owner, true)) return emptyList()
+        val binding = GitHubIssueClient.binding(session, repo)
+        // Legacy rows with no account/repository IDs stay in storage, but a name
+        // alone cannot prove they belong to this repository after a transfer.
+        return records.filter { it.binding == binding && it.repository.equals(repo.fullName, true) }
+            .sortedByDescending { it.created }
+    }
+    fun receiptFor(session: GitHubSession?, repo: GitHubRepo?, receipt: IssueReceipt?): IssueReceipt? =
+        receipt?.takeIf { value ->
+            !active.hasContent && recordsFor(session, repo).any { row -> row.number == value.number && row.url == value.url }
+        }
     fun save(value: IssueDraft): IssueNotebook {
         require(value.id == activeId) { "草稿已切换，未覆盖其他内容。" }
         return copy(drafts = drafts.map { if (it.id == activeId) value else it })
@@ -28,7 +47,10 @@ data class IssueNotebook(val activeId: String, val drafts: List<IssueDraft>, val
         fun empty(): IssueNotebook { val draft = IssueDraft(); return IssueNotebook(draft.id, listOf(draft)) }
         fun migrate(draft: IssueDraft, receipt: IssueReceipt?, repo: GitHubRepo?): IssueNotebook {
             val current = draft.copy(repository = draft.repository.ifEmpty { repo?.fullName.orEmpty() })
-            val row = if (receipt != null && repo != null) listOf(IssueRecord(receipt.number, receipt.url, "历史提交 #${receipt.number}", "", repo.fullName, draft.binding)) else emptyList()
+            val row = if (receipt != null && repo != null && receipt.number > 0 &&
+                receipt.url == "https://github.com/${repo.fullName}/issues/${receipt.number}") {
+                listOf(IssueRecord(receipt.number, receipt.url, "历史提交 #${receipt.number}", "", repo.fullName, draft.binding))
+            } else emptyList()
             return IssueNotebook(current.id, listOf(current), row)
         }
     }

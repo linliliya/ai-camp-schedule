@@ -6,6 +6,25 @@ import java.time.LocalDate
 data class ReminderEvent(val id: String, val at: Long, val taskId: String = "", val summary: Boolean = false)
 data class AlarmBatch(val at: Long, val events: List<ReminderEvent>)
 
+// The user may choose a different day (e.g. Friday for a Saturday class).
+// Anchor the override to the actual task day, never to the chosen alarm time or the historical task key.
+internal data class ReminderOverrides(
+    val times: Map<String, Long>,
+    val taskDays: Map<String, Long> = emptyMap()
+) {
+    fun forSnapshot(engine: ScheduleEngine, snapshot: Snapshot): ReminderOverrides {
+        if (times.isEmpty()) return ReminderOverrides(emptyMap())
+        val days = engine.allTasks(snapshot).asSequence()
+            .filter { it.id in times && !engine.complete(snapshot, it) }
+            .filter { task -> taskDays[task.id]?.let { it == task.date.toEpochDay() } ?: true }
+            .associate { it.id to it.date.toEpochDay() }
+        return ReminderOverrides(times.filterKeys { it in days }, days)
+    }
+}
+
+// "handled" retains the existing deduplication semantics, including obsolete/completed events.
+internal data class ReminderOutcome(val handled: List<ReminderEvent>, val skipped: List<ReminderEvent>)
+
 class ReminderPlan(private val engine: ScheduleEngine) {
     fun next(snapshot: Snapshot, settings: ReminderSettings, now: Instant,
              custom: Map<String, Long> = emptyMap(), delivered: Set<String> = emptySet(), previous: AlarmBatch? = null): AlarmBatch? {
@@ -17,7 +36,7 @@ class ReminderPlan(private val engine: ScheduleEngine) {
             ?.let { Instant.ofEpochMilli(it.at - 1) } ?: now
         val today = planningTime.atZone(BUSINESS_ZONE).toLocalDate()
         val candidates = mutableListOf<ReminderEvent>()
-        val all = engine.allTasks(snapshot).filterNot { engine.complete(snapshot, it) }
+        val all = engine.allTasks(snapshot).filter { it.ready(snapshot) && !engine.complete(snapshot, it) }
         for (offset in 0L..2L) {
             val date = today.plusDays(offset)
             if (engine.today(snapshot, date).any { !engine.complete(snapshot, it) }) {
@@ -41,6 +60,16 @@ class ReminderPlan(private val engine: ScheduleEngine) {
         val first = minOf(pending.minOfOrNull { it.at } ?: midnight, midnight)
         // Empty midnight batches keep plans fresh without posting an empty notification.
         return AlarmBatch(first, pending.filter { it.at == first })
+    }
+
+    internal fun dispatch(batch: AlarmBatch, snapshot: Snapshot, settings: ReminderSettings,
+                          custom: Map<String, Long>, processed: Set<String>, post: (ReminderEvent) -> Boolean): ReminderOutcome {
+        // A previously armed alarm may arrive between a remote schedule change and the next rebuild.
+        val expected = next(snapshot, settings, Instant.ofEpochMilli(batch.at - 1), custom, processed)
+        val current = expected?.takeIf { it.at == batch.at }?.events.orEmpty().toSet()
+        val pending = batch.events.filterNot { it.id in processed }.distinctBy { it.id }
+        val (handled, skipped) = pending.partition { it !in current || post(it) }
+        return ReminderOutcome(handled, skipped)
     }
 
     fun summaryTasks(snapshot: Snapshot, date: LocalDate): List<TaskOccurrence> =

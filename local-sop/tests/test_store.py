@@ -90,6 +90,80 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.search('老带新'), [])
         self.assertEqual(self.store.search('直播后')[0]['title'], '新话术')
 
+    def test_index_reads_each_file_once_and_invalidates_only_changed_paths(self):
+        for index in range(119):
+            (self.root / f'{index}.md').write_text(f'# 流程 {index}\n\n内部测试', encoding='utf-8')
+        read_bytes = Path.read_bytes
+        with patch.object(Path, 'read_bytes', autospec=True, side_effect=read_bytes) as reads:
+            self.assertEqual(len(self.store.documents()), 120)
+            self.assertEqual(reads.call_count, 120)
+            self.assertEqual(len(self.store.search('流程')), 50)
+            self.assertEqual(len(self.store.documents()), 120)
+            self.assertEqual(reads.call_count, 120)
+            (self.root / '0.md').rename(self.root / '更名.md')
+            (self.root / '1.md').unlink()
+            (self.root / '2.md').write_text('# 外部改动\n\n单独更新', encoding='utf-8')
+            (self.root / '新建.md').write_text('# 第一次创建', encoding='utf-8')
+            paths = {item['path'] for item in self.store.documents()}
+            self.assertFalse(paths.intersection({'0.md', '1.md'}))
+            self.assertTrue({'更名.md', '新建.md'} <= paths)
+            self.assertEqual([i['path'] for i in self.store.search('单独更新')], ['2.md'])
+            self.assertLessEqual(reads.call_count, 123)
+
+    def test_cold_search_reads_each_document_only_once(self):
+        self.store.search('Existing')
+        read_bytes = Path.read_bytes
+        cold = Store(self.root, self.base / 'new-index')
+        with patch.object(Path, 'read_bytes', autospec=True, side_effect=read_bytes) as reads:
+            self.assertEqual(len(cold.search('Existing')), 1)
+            self.assertEqual(reads.call_count, 1)
+
+    def test_save_verifies_disk_instead_of_relying_on_the_cached_index(self):
+        version = self.store.documents()[0]['version']
+        path = self.root / '原文.md'
+        previous = path.stat()
+        modified = self.raw.replace(b'Existing', b'Modified')
+        path.write_bytes(modified)
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        with self.assertRaises(StoreError) as stale:
+            self.store.save('原文.md', '# stale', version)
+        self.assertEqual(stale.exception.status, 409)
+        self.assertEqual(path.read_bytes(), modified)
+
+    def test_save_preserves_original_bom_and_restores_exact_historical_bytes(self):
+        version = self.store.document('原文.md')['version']
+        saved = self.store.save('原文.md', '# 新标题\r\n\r\n新正文\r\n', version)
+        self.assertEqual((self.root / '原文.md').read_bytes(), b'\xef\xbb\xbf' + saved['content'].encode())
+        history = self.store.history('原文.md')
+        self.store.restore('原文.md', history[0]['id'], saved['version'])
+        self.assertEqual((self.root / '原文.md').read_bytes(), self.raw)
+
+    def test_change_while_final_file_is_staged_is_not_overwritten(self):
+        version = self.store.document('原文.md')['version']
+        external = b'# Later external edit'
+        fsync = os.fsync
+        def intervene(fd):
+            fsync(fd)
+            if list(self.root.glob('.sop-write-*')):
+                (self.root / '原文.md').write_bytes(external)
+        with patch.object(module.os, 'fsync', side_effect=intervene):
+            with self.assertRaises(StoreError) as conflict:
+                self.store.save('原文.md', '# My draft', version)
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual((self.root / '原文.md').read_bytes(), external)
+        self.assertEqual(list(self.root.glob('.sop-write-*')), [])
+
+    def test_creation_does_not_overwrite_a_document_created_while_staging(self):
+        fsync = os.fsync
+        def intervene(fd):
+            fsync(fd)
+            (self.root / '新文档.md').write_bytes(b'# External')
+        with patch.object(module.os, 'fsync', side_effect=intervene):
+            with self.assertRaises(StoreError) as conflict:
+                self.store.create('新文档')
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual((self.root / '新文档.md').read_bytes(), b'# External')
+
     def test_invalid_and_outside_paths_are_rejected(self):
         for name in ['../secret.md', '.hidden.md', 'folder/../../secret.md', str(self.base / 'outside.md')]:
             with self.subTest(name=name), self.assertRaises(StoreError):

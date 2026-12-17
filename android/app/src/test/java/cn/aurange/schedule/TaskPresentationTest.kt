@@ -27,6 +27,7 @@ class TaskPresentationTest {
     @Test fun followAndDailyTasksAreNeverMistakenForOverdueDayTasks() {
         val tasks = listOf(task("overdue"), task("today", "4", due = date), task("daily", "all"), task("follow", follow = true))
         val groups = taskGroups(tasks, date, emptySet(), TaskFilter.ALL).associate { it.bucket to it.tasks.map { t -> t.template.title } }
+        assertEquals(TaskBucket.TODAY, groups.keys.first())
         assertEquals(listOf("overdue"), groups[TaskBucket.OVERDUE])
         assertEquals(listOf("today"), groups[TaskBucket.TODAY])
         assertEquals(listOf("daily"), groups[TaskBucket.DAILY])

@@ -27,6 +27,9 @@ import java.time.format.DateTimeFormatter
     val context = LocalContext.current
     val completed = model.engine.complete(state.displaySnapshot, task)
     val saving = task.id in state.pendingCompletions
+    val blocker = state.blockedBy(task)
+    val ready = blocker == null
+    val awaitingDate = state.awaitingPrizeMessageDate(task)
     val custom = state.custom[task.id]
     var detailMessage by remember(task.id) { mutableStateOf("") }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -45,6 +48,7 @@ import java.time.format.DateTimeFormatter
                     val label = if (task.template.day == "all" && task.phase.type != "tracking" && task.template.daysBeforeOpen == null) "全周 / 日常" else task.date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", java.util.Locale.CHINA))
                     Text(label + if (task.template.time.isNotEmpty()) " · ${task.template.time}" else "", fontSize = 12.sp, color = Muted)
                 }
+                if (!completed && blocker != null) Text("请先完成「${blocker.title}」", color = Amber, fontSize = 13.sp)
                 if (task.template.description.isNotEmpty()) WhiteCard {
                     Text("任务说明", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Text(task.template.description, color = Navy, fontSize = 14.sp, lineHeight = 24.sp)
@@ -53,7 +57,7 @@ import java.time.format.DateTimeFormatter
                         Text("持续跟进，完成后移出每日待办", color = phaseColor("prep"), fontSize = 12.sp)
                     }
                 }
-                TaskScriptCards(task, model.engine)
+                TaskScriptCards(task, model.engine, state)
                 if (onNote != null) TextButton(onClick = {
                     val text = "${task.template.title}\n\n补充内容：\n\n来源：第${task.camp.term}期 · ${task.phase.label} · ${task.date}\n"
                     if (!onNote(text)) detailMessage = "随手记正在处理，请稍后重试。"
@@ -75,7 +79,8 @@ import java.time.format.DateTimeFormatter
                         AppIcon(Glyph.Bell, tint = Blue, modifier = Modifier.size(17.dp))
                         Text("本机提醒", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Text(if (custom != null) "已设为 " + Instant.ofEpochMilli(custom).atZone(BUSINESS_ZONE).format(DateTimeFormatter.ofPattern("M月d日 HH:mm")) + "（北京时间）"
+                    Text(if (!ready) "完成本期前置任务后，可设置此项提醒。"
+                        else if (custom != null) "已设为 " + Instant.ofEpochMilli(custom).atZone(BUSINESS_ZONE).format(DateTimeFormatter.ofPattern("M月d日 HH:mm")) + "（北京时间）"
                         else if (task.clockTime != null) { if (state.settings.leadMinutes == 0) "默认按任务时间准时提醒" else "默认提前 ${state.settings.leadMinutes} 分钟提醒" }
                         else "此任务会进入每日汇总，也可以设置具体提醒时刻。", color = Muted, fontSize = 12.sp, lineHeight = 20.sp)
                     OutlinedButton(onClick = {
@@ -86,22 +91,22 @@ import java.time.format.DateTimeFormatter
                             TimePickerDialog(context, { _, hour, minute ->
                                 val at = LocalDate.of(year, month + 1, day).atTime(hour, minute).atZone(BUSINESS_ZONE).toInstant().toEpochMilli()
                                 if (at <= System.currentTimeMillis()) detailMessage = "请选择未来的提醒时间。"
-                                else { model.custom(task.id, at); onDismiss() }
+                                else { model.custom(task.id, at, task.date); onDismiss() }
                             }, initial.hour, initial.minute, true).show()
                         }, initial.year, initial.monthValue - 1, initial.dayOfMonth).show()
-                    }, enabled = !completed && !state.busy && !saving, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                    }, enabled = ready && !completed && !state.busy && !saving, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                         Text(if (custom == null) "设定提醒时间" else "修改提醒时间", fontSize = 12.sp)
                     }
-                    if (custom != null) TextButton(onClick = { model.custom(task.id, null) }, enabled = !state.busy) { Text("取消单独提醒", fontSize = 12.sp) }
+                    if (custom != null) TextButton(onClick = { model.custom(task.id, null, task.date) }, enabled = !state.busy) { Text("取消单独提醒", fontSize = 12.sp) }
                     if (!state.settings.enabled) Text("日程提醒已暂停，请在设置中开启。", color = Amber, fontSize = 12.sp)
                 }
                 if (detailMessage.isNotEmpty()) Text(detailMessage, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, lineHeight = 20.sp)
                 if (state.demo || !state.online) Text(if (state.demo) "演示模式仅供预览，登录后可同步完成状态。" else "当前显示离线缓存，联网同步后可标记完成。", color = Muted, fontSize = 12.sp, lineHeight = 20.sp)
             }
             Column(Modifier.background(Canvas).padding(horizontal = 22.dp, vertical = 12.dp)) {
-                Button(onClick = { model.complete(task) }, enabled = state.online && !state.demo && !state.busy && !saving,
+                Button(onClick = { model.complete(task) }, enabled = state.canToggle(task),
                     modifier = Modifier.fillMaxWidth().height(49.dp), shape = RoundedCornerShape(15.dp)) {
-                    val locked = state.demo || !state.online || state.busy
+                    val locked = state.demo || !state.online || state.busy || (!completed && (!ready || awaitingDate))
                     AppIcon(if (locked) Glyph.Lock else if (completed) Glyph.Repeat else Glyph.Check,
                         tint = if (state.online && !state.demo && !state.busy) Color.White else Muted, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(8.dp)); Text(when {
@@ -110,6 +115,8 @@ import java.time.format.DateTimeFormatter
                         !state.online -> if (completed) "已完成 · 联网后可修改" else "联网后可标记完成"
                         state.busy -> "同步中，请稍后操作"
                         completed -> "恢复为未完成"
+                        !ready -> "请先完成前置任务"
+                        awaitingDate -> "结营周周四起可标记完成"
                         else -> "标记为已完成"
                     })
                 }

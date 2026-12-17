@@ -12,7 +12,42 @@ test('IndexedDB serializes conflicting tabs and recovery keeps both versions',as
 test('success clears only current draft, preserves other images, and rejects mismatched receipts',async()=>{
   const {Store,storage}=scope();const a=await Store.open(storage);await a.setRepo('me/inbox');let d=a.current;d.body='保留稿';d.images=[{id:'image-1',blob:new Blob(['photo'])}];await a.save(d);await a.newDraft();d=a.current;d.body='提交稿';await a.save(d);
   await assert.rejects(a.receipt({repo:'other/inbox',number:1,url:'https://github.com/other/inbox/issues/1'},d.id),/不匹配/);
-  await a.receipt({repo:'me/inbox',number:2,url:'https://github.com/me/inbox/issues/2'},d.id);assert.equal(a.drafts.length,1);assert.equal(await a.drafts[0].images[0].blob.text(),'photo');assert.equal(a.state.records[0].number,2);a.close();
+  const receipt={repo:'me/inbox',number:2,url:'https://github.com/me/inbox/issues/2',draftId:d.id};
+  await assert.rejects(a.receipt(receipt,d.id),/核对|不匹配/);
+  receipt.fingerprint=require('node:crypto').createHash('sha256').update(JSON.stringify({body:d.body,images:[]})).digest('hex');
+  await assert.rejects(a.receipt({...receipt,draftId:'different-id'},d.id),/不匹配/);
+  await a.receipt(receipt,d.id);assert.equal(a.drafts.length,1);assert.equal(await a.drafts[0].images[0].blob.text(),'photo');assert.equal(a.state.records[0].number,2);a.close();
+});
+test('a late receipt cannot clear edited text, changed image bytes, or changes from another tab',async()=>{
+  const {Store,storage}=scope(),a=await Store.open(storage);
+  await a.setRepo('me/inbox');
+  const d=a.current;d.body='原稿';d.images=[{id:'image-test',mime:'image/png',blob:new Blob(['a'])}];await a.save(d);
+  const sha=x=>require('node:crypto').createHash('sha256').update(x).digest('hex');
+  const fingerprint=sha(JSON.stringify({body:d.body,images:[{id:'image-test',mime:'image/png',hash:sha('a')}]}));
+  const receipt={repo:d.repo,number:1,url:'https://github.com/me/inbox/issues/1',draftId:d.id,fingerprint};
+  await a.save({...d,body:'新稿'});
+  await assert.rejects(a.receipt(receipt,d.id),/不匹配/);
+  assert.equal(a.current.body,'新稿');
+  await a.save({...d,images:[{...d.images[0],blob:new Blob(['b'])}]});
+  await assert.rejects(a.receipt(receipt,d.id),/不匹配/);
+  assert.equal(await a.current.images[0].blob.text(),'b');
+  await a.save(d);
+  const b=await Store.open(storage);await b.save({...d,body:'其他窗口更新'});
+  await assert.rejects(a.receipt(receipt,d.id),/其他窗口/);
+  await a.reload();assert.equal(a.current.body,'其他窗口更新');a.close();b.close();
+});
+test('historical bad timestamps remain readable and never break sorting after reopening',async()=>{
+  const backup=JSON.stringify({schema:2,repo:'',activeId:'old-draft',drafts:[
+    {id:'old-draft',repo:'',body:'日期异常',created:'2026-01-01',updated:1},
+    {id:'other-draft',repo:'',body:'日期正常',created:'2026-01-01',updated:'2026-01-02'}
+  ],records:[]});
+  const {Store,storage}=scope({'camp-issue-notebook-v2':backup});
+  const a=await Store.open(storage);
+  assert.equal(a.drafts.length,2);
+  assert.equal(a.current.updated,1);
+  a.close();
+  const b=await Store.open(storage);
+  assert.equal(b.drafts.length,2);assert.equal(b.current.body,'日期异常');b.close();
 });
 test('invalid old data is not overwritten or replaced with an empty draft',async()=>{
   const {Store,storage}=scope({'camp-issue-notebook-v2':'{broken'});await assert.rejects(Store.open(storage));assert.equal(storage.getItem('camp-issue-notebook-v2'),'{broken');

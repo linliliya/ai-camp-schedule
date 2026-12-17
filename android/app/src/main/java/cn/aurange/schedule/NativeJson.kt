@@ -17,18 +17,24 @@ object NativeJson {
             TaskTemplate(t.get("day").toString(), t.getString("t"), t.optString("d"), t.optString("time"), links,
                 t.optBoolean("follow"), t.optBoolean("notW1"), t.optionalString("id"),
                 t.optionalString("idDay"), t.optionalString("idWeek"), t.optLong("afterDays"), t.optLong("afterMonths"),
-                if (t.has("daysBeforeOpen")) t.getLong("daysBeforeOpen") else null, t.optBoolean("untilOpen"))
+                if (t.has("daysBeforeOpen")) t.getLong("daysBeforeOpen") else null, t.optBoolean("untilOpen"), t.optionalString("afterKey"),
+                t.optLong("graceDays"), t.optBoolean("skipExam"), t.optBoolean("skipAfterExam"))
         }
         val linkJson = json.getJSONObject("links")
         val links = linkJson.keys().asSequence().associateWith { key ->
             val link = linkJson.getJSONObject(key); DocumentLink(link.getString("text"), link.getString("url"))
         }
         fun taskMap(value: JSONObject) = value.keys().asSequence().associate { it.toInt() to tasks(value.getJSONArray(it)) }
+        val examBatches = json.optJSONArray("examBatches")?.objects().orEmpty().map { batch ->
+            val weeks = batch.getJSONObject("weeks")
+            ExamBatch(batch.getInt("term"), LocalDate.parse(batch.getString("anchor")), batch.getBoolean("replace"),
+                weeks.keys().asSequence().associate { LocalDate.parse(it) to tasks(weeks.getJSONArray(it)) })
+        }
         return SopData(config.getString("url"), config.getString("key"), links,
             tasks(json.getJSONArray("prep")), tasks(json.getJSONArray("open")), tasks(json.getJSONArray("rest")),
             tasks(json.getJSONArray("regular")), taskMap(json.getJSONObject("extras")),
             tasks(json.getJSONArray("closing")), tasks(json.optJSONArray("tracking") ?: JSONArray()),
-            taskMap(json.optJSONObject("exam") ?: JSONObject()))
+            taskMap(json.optJSONObject("exam") ?: JSONObject()), tasks(json.optJSONArray("sharing") ?: JSONArray()), examBatches)
     }
 
     fun snapshot(text: String, syncedAt: Long? = null): Snapshot {

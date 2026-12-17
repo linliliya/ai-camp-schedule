@@ -10,11 +10,15 @@ import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
 
+internal fun loadScheduleEngine(context: Context) = ScheduleEngine(
+    context.assets.open("schedule.json").bufferedReader().use { NativeJson.sop(it.readText()) }
+)
+
 class ScheduleRepository internal constructor(context: Context,
     private val transport: ((String, JSONObject, String?) -> JSONObject)? = null) {
-    val store = LocalStore(context.applicationContext)
-    val sop: SopData = context.assets.open("schedule.json").bufferedReader().use { NativeJson.sop(it.readText()) }
-    val engine = ScheduleEngine(sop)
+    val engine = loadScheduleEngine(context)
+    val sop: SopData = engine.sop
+    val store = LocalStore(context.applicationContext, engine)
     private val mutex = Mutex()
 
     private fun request(path: String, body: JSONObject, token: String? = null): JSONObject {
@@ -136,7 +140,6 @@ class ScheduleRepository internal constructor(context: Context,
                 // The RPC acknowledges this version; persist it for alarms without another full refresh.
                 val old = store.snapshot()
                 store.snapshot(old.copy(tasks = old.tasks + (task.id to TaskState(completed, confirmed.getInt("version")))))
-                if (completed) store.custom(task.id, null)
                 store.snapshot()
             } catch (e: Exception) {
                 if (e is AccessDenied || e is LoginExpired) store.clearAccount()

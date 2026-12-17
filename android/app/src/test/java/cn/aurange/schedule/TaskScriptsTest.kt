@@ -10,12 +10,101 @@ class TaskScriptsTest {
         val sop=NativeJson.sop(File(System.getProperty("schedule.assets"),"schedule.json").readText())
         val engine=ScheduleEngine(sop);val camp=Camp("test",1,java.time.LocalDate.of(2026,10,25),setOf(2,6))
         val phase=engine.phases(camp).first{it.key=="week-2"};val task=engine.tasks(camp,phase).first{it.template.title=="公布上周成长值榜单"}
-        val rows=catalog.forCamp(task,engine);assertEquals(52,rows.size)
-        val closing=rows.first{it.id=="course-w12"}
-        assertTrue(closing.contextLabel.contains("第12周"))
-        assertTrue(closing.body.contains("第 13 周周三 23:59"))
+        val rows = catalog.forCamp(task, engine)
+        assertEquals(58, rows.size)
+        assertTrue(rows.single { it.id == "course-w12" }.contextLabel.contains("第12周"))
+        for (id in listOf("course-w11", "course-w12", "graduation", "graduation-collect", "homework-graduation")) {
+            assertBothSubmissionDeadlines(rows.single { it.id == id })
+        }
         assertTrue(rows.none { Regex("\\d{4}年\\d+月\\d+日").containsMatchIn(it.body) })
     }
+
+    private fun assertBothSubmissionDeadlines(script: TaskScript) {
+        val text = script.body.replace(Regex("""\s+"""), "")
+        assertTrue(script.id, "作业页" in text && "问卷" in text)
+        assertTrue(script.id, "第12周周日24:00" in text)
+        assertTrue(script.id, Regex("""第13周周三(晚上)?23:59""").containsMatchIn(text))
+    }
+
+    @Test fun openingPreviewDoesNotPullTheFullFirstLessonIntoPreCampMessages() {
+        val engine = ScheduleEngine(NativeJson.sop(File(System.getProperty("schedule.assets"), "schedule.json").readText()))
+        for (examWeek in listOf(1, 7, 12)) {
+            val camp = Camp("test", 1, java.time.LocalDate.of(2026, 10, 19), examWeek = examWeek)
+            val tasks = engine.allTasks(Snapshot(listOf(camp)))
+            val notice = tasks.single { it.key == "open|all|向已购学员发送开营安排与预习资料" }
+            assertEquals(listOf("opening-notice", "opening-preview"), catalog.forTask(notice).map { it.id })
+            assertFalse(tasks.flatMap { catalog.forTask(it) }.any { it.id == "course-w1" })
+            val reference = catalog.forCamp(notice, engine).single { it.id == "course-w1" }
+            assertTrue("第1周课程" in reference.contextLabel && "仅供查阅" in reference.contextLabel)
+            assertFalse(catalog.forTask(notice).any { "24:00" in it.body })
+        }
+    }
+
+    @Test fun examOnlyMapsPracticeAndLiveUpdatesUnlessGraduationIsAlsoDue() {
+        val engine = ScheduleEngine(NativeJson.sop(File(System.getProperty("schedule.assets"), "schedule.json").readText()))
+        for (examWeek in 1..12) {
+            val camp = Camp("test", 1, java.time.LocalDate.of(2026, 10, 20), examWeek = examWeek)
+            val exam = engine.phases(camp).single { it.type == "exam" }
+            val tasks = engine.tasks(camp, exam)
+            val scripts = tasks.flatMap { catalog.forTask(it) }
+            assertFalse(scripts.any { it.id == "homework" || it.id == "homework-sunday" })
+            assertTrue("随堂练习" in scripts.single { it.id == "course-exam" }.body)
+            val practice = catalog.forTask(tasks.single { it.key == "week-7|0|exam-practice" }).single()
+            assertEquals("exam-practice", practice.id)
+            assertTrue("随堂练习" in practice.body)
+            val daily = tasks.single { it.key.endsWith("|日常：督学 / 答疑 / 辅助讲师直播答疑") }
+            val dailyIds = catalog.forTask(daily).map { it.id }
+            assertTrue("live" in dailyIds)
+            assertEquals(examWeek == 12, "homework-graduation" in dailyIds)
+            if (examWeek == 12) {
+                val homework = tasks.filter { it.template.skipExam }
+                assertEquals(2, homework.size)
+                homework.forEach { assertBothSubmissionDeadlines(catalog.forTask(it).single()) }
+            }
+        }
+    }
+
+    @Test fun sundayHomeworkDoesNotReopenTheQuestionnaireAndWeekTwelveExplainsBothDeadlines() {
+        for (week in 1..11) {
+            val friday = catalog.forKey("week-$week|5|提醒本周作业截止时间").single()
+            val sunday = catalog.forKey("week-$week|0|提醒本周作业提交截止").single().forWeek(week)
+            assertEquals("homework", friday.id)
+            assertEquals("homework-sunday", sunday.id)
+            assertTrue("24:00" in sunday.body)
+            assertFalse("答疑问卷" in sunday.body)
+            assertFalse(sunday.blankFields.any { "答疑问卷" in it })
+        }
+        for (key in listOf("week-12|5|提醒本周作业截止时间", "week-12|0|提醒本周作业提交截止")) {
+            val script = catalog.forKey(key).single().forWeek(12)
+            assertEquals("homework-graduation", script.id)
+            assertBothSubmissionDeadlines(script)
+        }
+    }
+
+    @Test fun graduationFormMessagesKeepTheLinkBlankAndTheShowcaseVoluntary() {
+        val messages = mapOf(
+            "week-12|1|发送毕业作品提交与展示意愿问卷" to "graduation-collect",
+            "week-12|1|再次提醒学员提交毕业作品" to "graduation-monday",
+            "week-12|3|再次提醒学员提交毕业作品" to "graduation-wednesday"
+        )
+        for ((key, id) in messages) {
+            val message = catalog.forKey(key).single().forWeek(if (id == "graduation-collect") 12 else 13)
+            assertEquals(id, message.id)
+            assertEquals(listOf("【本期本小队问卷链接】"), message.blankFields)
+            assertTrue(id, "自愿" in message.body && "一次" in message.body && "23:59" in message.body)
+        }
+    }
+
+    @Test fun topFiveMessageConfirmsDeliveryAfterAddressesWereCollected() {
+        val script = catalog.forKey("week-12|2|closing-top5-confirm").single().forWeek(13)
+        assertEquals("top5-prize-info", script.id)
+        assertTrue("已收到" in script.body || "已经收到" in script.body)
+        assertFalse(Regex("填写|收集表|已寄出").containsMatchIn(script.body))
+        assertFalse("【本期奖品信息收集表链接】" in script.blankFields)
+        assertFalse(catalog.forKey("week-12|2|closing-top5-addresses").any { it.id == script.id })
+        assertTrue(catalog.forKey("week-12|5|逐一私信 Top 5 收集奖品寄送信息").isEmpty())
+    }
+
     @Test fun scriptsUseRelativeDeadlinesAndLeaveUnknownFactsBlank() {
         val homework=catalog.forKey("week-6|5|提醒本周作业截止时间").single().forWeek(6)
         assertTrue(homework.body.contains("本周日晚24:00"))
@@ -24,13 +113,20 @@ class TaskScriptsTest {
         assertFalse(homework.body.contains("【本周答疑问卷链接】"))
         assertTrue(homework.blankFields.contains("【本周答疑问卷链接】"))
         assertFalse(homework.blankFields.contains("【作业截止日期】"))
-        val identity=catalog.forKey("week-7|4|提醒报考学员完成实名认证").single().forWeek(7)
-        assertTrue(identity.body.contains("实名认证截止时间：以本期通知为准"))
-        assertFalse(identity.blankFields.contains("【本期实名认证截止日期及时间】"))
-        assertFalse(identity.body.contains("https://"))
-        val registration=catalog.forKey("week-6|5|发布本期工信部证书报考信息收集问卷").single().forWeek(6)
-        assertTrue(registration.body.contains("截止时间以本期报名通知为准"))
-        assertFalse(registration.blankFields.contains("【报名截止日期】"))
+        assertTrue(catalog.forKey("week-7|4|提醒报考学员完成实名认证").isEmpty())
+        val registration = catalog.forKey("week-6|5|exam-registration")
+        assertEquals(listOf("exam-registration", "exam-supplement"), registration.map { it.id })
+        for (row in registration) {
+            val message = row.forWeek(6)
+            assertTrue("【本期飞书报名问卷链接】" in message.blankFields)
+            assertTrue("【学员交件截止时间】" in message.blankFields)
+            assertTrue("【考试信息查询日期】" in message.blankFields)
+            assertFalse(Regex("审核中|初始密码|https?://|12\\s*月").containsMatchIn(message.body))
+        }
+        assertEquals("exam-deadline", catalog.forKey("week-6|0|exam-deadline").single().id)
+        val query = catalog.forKey("week-7|5|exam-query").single().forWeek(7)
+        assertEquals("exam-query", query.id)
+        assertTrue("【考试信息查询入口】" in query.blankFields)
     }
     @Test fun flexibleCampDatesDoNotChangeScriptBodies() {
         val sop=NativeJson.sop(File(System.getProperty("schedule.assets"),"schedule.json").readText())
@@ -44,7 +140,7 @@ class TaskScriptsTest {
             val task=engine.tasks(camp,phase).first { it.template.title=="公布上周成长值榜单" }
             catalog.forCamp(task,engine).associate { it.id to it.body }
         }
-        assertEquals(52,libraries.first().size)
+        assertEquals(58,libraries.first().size)
         assertEquals(libraries.first(),libraries.last())
     }
     @Test fun keysMatchAllTwelveCourseWeeksAndReferralsWithoutChangingOccurrences() {

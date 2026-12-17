@@ -8,15 +8,33 @@ def signingFile = rootProject.file('signing.properties')
 def signingProps = new Properties()
 if (signingFile.exists()) signingFile.withInputStream { signingProps.load(it) }
 
+// Keep the private offline build as the default. Use isolated outputs for an
+// intentionally prompt-free build so stale merged assets cannot be reused.
+def promptMode = providers.gradleProperty('promptLibrary').getOrElse('personal')
+if (!(promptMode in ['personal', 'omit'])) {
+    throw new IllegalArgumentException('Use -PpromptLibrary=personal or -PpromptLibrary=omit.')
+}
+def includePrompts = promptMode == 'personal'
+if (!includePrompts) {
+    layout.buildDirectory.set(layout.projectDirectory.dir('build/without-prompts'))
+}
+
 android {
     namespace 'cn.aurange.schedule'
     compileSdk 35
+    // MainActivity selects simplified Chinese even when the device uses another locale.
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
     defaultConfig {
         applicationId 'cn.aurange.schedule'
         minSdk 26
         targetSdk 35
-        versionCode 24
-        versionName '1.11.2'
+        versionCode 25
+        versionName '1.12.0'
+        buildConfigField 'boolean', 'INCLUDE_PERSONAL_PROMPTS', includePrompts.toString()
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     signingConfigs {
@@ -42,15 +60,39 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = '17' }
-    sourceSets.main.assets.srcDir rootProject.file('../.prompt-library/assets')
+    if (includePrompts) {
+        sourceSets.main.assets.srcDir rootProject.file('../.prompt-library/assets')
+    }
     buildFeatures { compose true; buildConfig true }
-    bundle { language { enableSplit = false } }
     testOptions { unitTests.all {
         dependsOn 'generateWebParityFixture'
         systemProperty 'schedule.assets', file('src/main/assets').absolutePath
         systemProperty 'schedule.webFixture', layout.buildDirectory.file('generated/tests/web-model.json').get().asFile.absolutePath
     } }
     packaging { resources.excludes += '/META-INF/{AL2.0,LGPL2.1}' }
+}
+
+// Inspect the exact APK selected for handoff, even if it was built elsewhere.
+tasks.register('verifyPromptFreeApk') {
+    group = 'verification'
+    description = 'Check an existing schedule APK for private prompt assets. Pass -PapkFile=<absolute path>.'
+    def path = providers.gradleProperty('apkFile')
+    doLast {
+        if (!path.present || !file(path.get()).isFile()) {
+            throw new IllegalArgumentException('Specify an existing APK with -PapkFile=<absolute path>.')
+        }
+        new java.util.zip.ZipFile(file(path.get())).withCloseable { zip ->
+            def files = Collections.list(zip.entries())*.name
+            if (!files.containsAll(['AndroidManifest.xml', 'assets/schedule.json', 'assets/task-scripts.json'])) {
+                throw new IllegalStateException('Expected a schedule APK with its manifest, schedule and task scripts.')
+            }
+            if (files.any { it.tokenize('/').any { part -> part.equalsIgnoreCase('prompt-library.json') ||
+                    part.equalsIgnoreCase('.prompt-library') } }) {
+                throw new IllegalStateException('Personal prompts found. Rebuild with -PpromptLibrary=omit and check the selected APK.')
+            }
+            logger.lifecycle('Checked {}. No prompt-library.json or .prompt-library entries.', path.get())
+        }
+    }
 }
 
 tasks.register('generateWebParityFixture', Exec) {

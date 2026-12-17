@@ -3,6 +3,8 @@ import StarterKit from '@tiptap/starter-kit';
 import { Markdown } from '@tiptap/markdown';
 import { TableKit } from '@tiptap/extension-table';
 import Image from '@tiptap/extension-image';
+import { TaskItem, TaskList } from '@tiptap/extension-list';
+import { keepLineEndings, richEdit } from './markdown.js';
 import { createIcons, BookOpen, Search, Plus, ChevronRight, ChevronDown, FileText, Inbox, FolderOpen, Menu, X, Pencil, Check, Copy, Download, History, ArrowLeft, Bold, Italic, List, ListOrdered, Quote, Code, Link, Table, Undo2, Redo2, Save, MoreHorizontal, PanelLeftClose, FileCode2, AlertCircle, RotateCcw } from 'lucide';
 import './style.css';
 
@@ -10,7 +12,11 @@ const icons = { BookOpen, Search, Plus, ChevronRight, ChevronDown, FileText, Inb
 const $ = selector => document.querySelector(selector);
 const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
 const esc = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
-const state = { documents: [], doc: null, editor: null, editing: false, source: false, dirty: false, busy: false, scope: '', load: 0, editVersion: '', baseRich: '', history: [] };
+const state = {
+  documents: [], doc: null, editor: null, editing: false, source: false, dirty: false,
+  busy: false, scope: '', load: 0, editVersion: '', baseRich: '', original: '', history: [],
+  draft: null, review: null,
+};
 const time = value => new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(value * 1000);
 const paintIcons = () => createIcons({ icons, attrs: { 'stroke-width': 1.7 } });
 
@@ -36,6 +42,18 @@ $('#app').innerHTML = `
   <dialog id="new-dialog" class="small-dialog"><form id="new-form"><div class="dialog-heading"><h2>新建文档</h2><button type="button" class="icon-button dialog-close" aria-label="关闭新建">${icon('x')}</button></div><label>文档标题<input id="new-title" required maxlength="100" placeholder="例如：第 3 周老带新话术"></label><label>保存位置<select id="new-folder"><option value="">SOP 目录</option><option value="收件箱">收件箱 · 待整理内容</option><option value="维护与入库">维护与入库</option></select></label><p class="form-note" id="new-error">创建后即可编辑，内容会保存为本地 Markdown 文档。</p><div class="dialog-actions"><button type="button" class="button dialog-close">取消</button><button class="button primary" type="submit">创建文档</button></div></form></dialog>
   <dialog id="history-dialog" class="history-dialog"><div class="dialog-heading"><div><h2>修改历史</h2><p>每次保存前，保留原文以便恢复</p></div><button class="icon-button dialog-close" aria-label="关闭历史">${icon('x')}</button></div><div id="history-items"></div><div id="revision-panel" hidden><h3 id="revision-title"></h3><pre id="revision-content"></pre><button id="restore-version" class="button primary">恢复到此版本</button></div></dialog>
   <dialog id="conflict-dialog" class="conflict-dialog"><div class="dialog-heading"><div><h2>文件已有新的修改</h2><p>当前草稿已保留，可以复制需要的段落，再合并到最新原文。</p></div><button class="icon-button dialog-close" aria-label="关闭对比">${icon('x')}</button></div><div class="compare-columns"><label>我的草稿<textarea id="my-draft" readonly></textarea></label><label>文件中的最新内容<textarea id="disk-content" readonly></textarea></label></div><div class="dialog-actions"><button class="button" id="copy-draft">复制我的草稿</button><button class="button primary" id="load-latest">查看最新文档</button></div></dialog>
+  <dialog id="source-review" class="conflict-dialog" aria-labelledby="review-heading">
+    <h2 id="review-heading">核对排版带来的变化</h2>
+    <p>部分内容无法按原格式保留。请核对清单、链接、视频和批注，再决定是否写入。</p>
+    <div class="compare-columns">
+      <label>排版前的 Markdown<textarea id="review-original" readonly></textarea></label>
+      <label>将要保存的 Markdown<textarea id="review-result" readonly></textarea></label>
+    </div>
+    <div class="dialog-actions">
+      <button class="button dialog-close">返回编辑</button>
+      <button class="button primary" id="review-save">确认保存修改后的内容</button>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>`;
 
 async function api(route, payload) {
@@ -49,13 +67,105 @@ async function api(route, payload) {
 let toastTimer;
 function toast(message) { $('#toast').textContent = message; $('#toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 3500); }
 function draftKey() { return `local-sop.draft:${state.root}:${state.doc?.path}`; }
-function storedDraft() { try { return JSON.parse(localStorage.getItem(draftKey()) || 'null'); } catch { return null; } }
-function clearDraft(key = draftKey()) { try { localStorage.removeItem(key); } catch { /* Saving files does not depend on browser storage. */ } }
-function content() { return state.source ? $('#markdown-source').value : state.editor.getMarkdown(); }
-function storeDraft() {
-  if (!state.doc || !state.editing) return;
-  try { if (state.dirty) localStorage.setItem(draftKey(), JSON.stringify({ content: content(), version: state.editVersion })); else localStorage.removeItem(draftKey()); } catch { toast('浏览器草稿空间不足，请及时保存文档。'); }
+function storedDrafts() {
+  const prefix = draftKey(), drafts = [];
+  // The unsuffixed key belongs to the original single-draft editor.
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key !== prefix && !(key.startsWith(prefix + ':') && /^[a-f0-9-]{36}$/.test(key.slice(prefix.length + 1)))) continue;
+      const raw = localStorage.getItem(key);
+      let draft;
+      try { draft = JSON.parse(raw); } catch { continue; }
+      if (typeof draft?.content === 'string' && typeof draft.version === 'string') {
+        drafts.push({ ...draft, key, raw, owned: false });
+      }
+    }
+  } catch { /* Users can still open and save files when storage is unavailable. */ }
+  return drafts.sort((a, b) => (b.updated || 0) - (a.updated || 0));
 }
+function clearDraft(draft) {
+  try {
+    if (draft && localStorage.getItem(draft.key) === draft.raw) localStorage.removeItem(draft.key);
+  } catch { /* Saving files does not depend on browser storage. */ }
+}
+function matchesEditor(markdown) {
+  const { editor } = state;
+  const parsed = editor.markdown.parse(markdown);
+  const candidate = parsed.content?.length
+    ? editor.schema.nodeFromJSON(parsed)
+    : editor.schema.topNodeType.createAndFill();
+  candidate.check();
+  const edited = editor.state.doc;
+  if (candidate.eq(edited)) return true;
+  // The editor appends one empty paragraph after a final non-paragraph block.
+  if (candidate.lastChild?.type.name === 'paragraph') return false;
+  return candidate.copy(candidate.content.addToEnd(editor.schema.nodes.paragraph.create())).eq(edited);
+}
+function editorValue() {
+  const value = state.source
+    ? { content: keepLineEndings(state.original, $('#markdown-source').value) }
+    : richEdit(state.original, state.baseRich, state.editor.getMarkdown(), matchesEditor);
+  if (state.review != null && value.content !== state.review) value.review = state.review;
+  return value;
+}
+function storeDraft(value) {
+  if (!state.doc || !state.editing) return true;
+  const previous = state.draft;
+  if (!state.dirty) {
+    if (previous?.owned) { clearDraft(previous); state.draft = null; }
+    return true;
+  }
+  try {
+    value ??= editorValue();
+    const unchanged = previous && localStorage.getItem(previous.key) === previous.raw;
+    if (unchanged && previous.content === value.content && previous.review === value.review && !!previous.source === state.source) return true;
+    const key = unchanged && previous.owned ? previous.key : draftKey() + ':' + crypto.randomUUID();
+    const draft = { ...value, version: state.editVersion, source: state.source, updated: Date.now() };
+    const raw = JSON.stringify(draft);
+    localStorage.setItem(key, raw);
+    state.draft = { ...draft, raw, key, owned: true };
+    if (previous && key !== previous.key) clearDraft(previous);
+    return true;
+  } catch {
+    toast('暂时无法在浏览器内保存草稿，请先保存文档或复制原文。');
+    return false;
+  }
+}
+function editorChanged() {
+  const value = editorValue();
+  state.dirty = value.content !== state.doc.content;
+  storeDraft(value);
+  saveStatus();
+}
+function confirmLeave() {
+  return !state.dirty || (storeDraft() && confirm('当前修改尚未保存。草稿已保留在本机，仍要切换文档吗？'));
+}
+function showDraftNotice() {
+  const previousKey = $('#draft-options')?.value;
+  const drafts = storedDrafts();
+  if (!drafts.length) { notice(''); return; }
+  const selected = () => drafts.find(draft => draft.key === $('#draft-options')?.value) || drafts[0];
+  notice('这篇文档有 ' + drafts.length + ' 份未保存的本机草稿。', [
+    ['恢复草稿', () => recoverDraft(selected())],
+    ['丢弃草稿', () => {
+      if (confirm('确定丢弃这份本机草稿吗？原文不受影响。')) { clearDraft(selected()); showDraftNotice(); }
+    }],
+  ]);
+  if (drafts.length > 1) {
+    const select = document.createElement('select');
+    select.id = 'draft-options';
+    select.setAttribute('aria-label', '选择要恢复的草稿');
+    drafts.forEach(draft => {
+      const label = draft.updated ? time(draft.updated / 1000) : '旧版草稿';
+      select.add(new Option(label + ' · ' + draft.content.trim().slice(-28), draft.key));
+    });
+    if (drafts.some(draft => draft.key === previousKey)) select.value = previousKey;
+    $('#notice button').before(select);
+  }
+}
+window.addEventListener('storage', event => {
+  if (state.doc && !state.editing && event.key?.startsWith(draftKey())) showDraftNotice();
+});
 function notice(message, buttons = []) {
   const node = $('#notice'); node.replaceChildren(); node.hidden = !message;
   if (!message) return;
@@ -67,6 +177,7 @@ function saveStatus() {
   $('#save-status').classList.toggle('unsaved', state.dirty);
   $('#save-doc').disabled = state.busy || !state.dirty;
   $('#cancel-edit').disabled = state.busy; $('#source-toggle').disabled = state.busy; $('#edit-doc').disabled = state.busy;
+  $('#new-doc').disabled = state.busy;
   $('#markdown-source').disabled = state.busy; $('#block-type').disabled = state.busy;
   document.querySelectorAll('[data-command]').forEach(button => { button.disabled = state.busy; });
   if (state.editor && state.editor.isEditable !== (state.editing && !state.busy)) state.editor.setEditable(state.editing && !state.busy, false);
@@ -84,13 +195,24 @@ function makeEditor(markdown, editable) {
   state.editor?.destroy();
   $('#editor').replaceChildren();
   state.editor = new Editor({
-    element: $('#editor'), extensions: [StarterKit.configure({ link: { openOnClick: false, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } } }), Markdown, TableKit.configure({ table: { resizable: false } }), LocalImage],
+    element: $('#editor'), extensions: [
+      StarterKit.configure({ link: { openOnClick: false, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } } }),
+      Markdown, TableKit.configure({ table: { resizable: false } }), LocalImage, TaskList,
+      TaskItem.configure({ nested: true, a11y: { checkboxLabel: node => '任务勾选 ' + node.textContent } }),
+    ],
     content: markdown, contentType: 'markdown', editable,
     editorProps: { attributes: { 'aria-label': editable ? 'SOP 正文编辑区' : 'SOP 正文', spellcheck: 'false' } },
-    onUpdate: () => { if (state.editing && !state.source) { state.dirty = state.editor.getMarkdown() !== state.baseRich; storeDraft(); saveStatus(); } },
+    onUpdate: () => { if (state.editing && !state.source) editorChanged(); },
     onSelectionUpdate: () => updateToolbar(),
   });
+  // Let Tiptap insert the editable paragraph after a final image/table before
+  // capturing the baseline. Focusing that paragraph must not create a draft.
+  if (editable) {
+    const { view, state: initial } = state.editor;
+    view.dispatch(initial.tr.setMeta('preventUpdate', true).setMeta('addToHistory', false));
+  }
   state.baseRich = state.editor.getMarkdown();
+  state.original = markdown;
 }
 function readBody(markdown) { return markdown.replace(/^\uFEFF?#[ \t]+[^\r\n]+\r?\n/, '').trimStart(); }
 let contentScrollRequest = 0;
@@ -137,48 +259,67 @@ function switchEditUI(editing) {
   $('#markdown-source').hidden = !editing || !state.source; $('#editor').hidden = editing && state.source;
   $('#source-toggle').classList.toggle('selected', state.source);
 }
-async function openDocument(path, { force = false, focusText = '', line = 0 } = {}) {
-  if (!force && state.dirty && !confirm('当前修改尚未保存。草稿已保留在本机，仍要切换文档吗？')) return;
-  storeDraft();
+async function openDocument(path, { force = false, focusText = '', line = 0, saved = null } = {}) {
+  if (!force && !confirmLeave()) return false;
+  if (force && !storeDraft()) return false;
   const own = ++state.load;
   try {
-    const doc = await api('/api/document?path=' + encodeURIComponent(path)); if (own !== state.load) return;
+    const doc = saved || await api('/api/document?path=' + encodeURIComponent(path));
+    if (own !== state.load || !storeDraft()) return false;
     if (state.scope && !path.startsWith(state.scope)) state.scope = '';
     state.doc = doc; state.editing = false; state.source = false; state.dirty = false;
+    state.draft = null; state.review = null;
     $('#collection-page').hidden = true; $('#reading-area').hidden = false;
     $('#document-title').textContent = doc.title; $('#crumb-title').textContent = doc.title;
     $('#doc-modified').textContent = '修改于 ' + time(doc.modified); $('#doc-size').textContent = `${doc.size.toLocaleString()} 字`;
     switchEditUI(false); makeEditor(readBody(doc.content), false); updateOutline(); renderTree(); saveStatus();
     history.replaceState(null, '', '#doc=' + encodeURIComponent(path));
     $('#reading-area').scrollTop = 0; document.body.classList.remove('sidebar-open');
-    const draft = storedDraft();
-    if (draft) notice('这篇文档有一份未保存的本机草稿。', [['恢复草稿', () => recoverDraft(draft)], ['丢弃草稿', () => { clearDraft(); notice(''); }]]); else notice('');
+    showDraftNotice();
     if (line) focusText = (doc.content.split(/\r?\n/)[line - 1] || '').replace(/^[#>*\-\s]+/, '').replace(/[*_`\\]/g, '').slice(0, 18);
     if (focusText) scrollToContent([...$('#editor').querySelectorAll('h2,h3,p,li')].find(node => node.textContent.includes(focusText)), { block: 'center' });
-  } catch (error) { toast(error.message); }
+    return true;
+  } catch (error) { toast(error.message); return false; }
 }
-function startEditing(initial = state.doc?.content, version = state.doc?.version) {
-  if (!state.doc) return;
-  notice(''); state.editing = true; state.source = false; state.editVersion = version;
-  makeEditor(state.doc.content, true);
-  if (initial !== state.doc.content) state.editor.commands.setContent(initial, { contentType: 'markdown' });
+function startEditing(draft = null) {
+  if (!state.doc || state.busy) return;
+  const initial = draft?.content ?? state.doc.content;
+  notice(''); state.editing = true; state.source = !!draft?.source; state.editVersion = state.doc.version;
+  state.draft = draft; state.review = draft?.review;
+  makeEditor(initial, true);
+  if (state.source) $('#markdown-source').value = initial;
   state.dirty = initial !== state.doc.content; switchEditUI(true); updateOutline(); saveStatus();
-  state.editor.commands.focus('end');
+  if (state.source) $('#markdown-source').focus();
+  else state.editor.commands.focus('end');
 }
 function recoverDraft(draft) {
   if (draft.version !== state.doc.version) return showConflict(state.doc, draft.content);
-  startEditing(draft.content, draft.version); state.dirty = true; saveStatus();
+  startEditing(draft);
 }
-async function saveDocument() {
+async function saveDocument(approvedContent) {
   if (!state.editing || state.busy || !state.dirty) return;
-  const draft = content(); const path = state.doc.path; const title = state.doc.title;
-  const version = state.editVersion; const savedKey = draftKey(); const view = state.load;
-  storeDraft(); state.busy = true; saveStatus();
+  const value = editorValue();
+  const { content: draft, review } = value;
+  if (review != null && approvedContent !== draft) {
+    const dialog = $('#source-review');
+    $('#review-original').value = review;
+    $('#review-result').value = draft;
+    $('#review-save').onclick = () => { dialog.close(); saveDocument(draft); };
+    if (!dialog.open) dialog.showModal();
+    return;
+  }
+  const { path, title } = state.doc, version = state.editVersion, view = state.load;
+  const savedDraft = storeDraft(value) ? state.draft : null;
+  state.busy = true; saveStatus();
   try {
     const doc = await api('/api/save', { path, content: draft, version });
-    await refreshDocuments(); clearDraft(savedKey);
-    if (state.load === view && state.doc?.path === path) { state.dirty = false; state.editing = false; await openDocument(doc.path, { force: true }); }
+    clearDraft(savedDraft);
+    if (state.load === view && state.doc?.path === path) {
+      state.dirty = false; state.editing = false;
+      await openDocument(doc.path, { force: true, saved: doc });
+    }
     toast(`已保存「${title}」`);
+    await refreshDocuments().catch(() => toast('原文已保存，目录暂时无法刷新。'));
   } catch (error) {
     if (state.doc?.path === path && state.load === view) {
       if (error.status === 409 && error.data.current) showConflict(error.data.current, draft); else notice(error.message);
@@ -186,10 +327,10 @@ async function saveDocument() {
     toast(error.message);
   } finally { state.busy = false; saveStatus(); }
 }
-function showConflict(current, draft = content()) {
+function showConflict(current, draft) {
   $('#my-draft').value = draft; $('#disk-content').value = current.content;
   $('#conflict-dialog').showModal();
-  $('#load-latest').onclick = async () => { $('#conflict-dialog').close(); state.dirty = false; state.editing = false; await openDocument(current.path, { force: true }); };
+  $('#load-latest').onclick = async () => { $('#conflict-dialog').close(); await openDocument(current.path, { force: true }); };
 }
 async function copyText(text) { try { await navigator.clipboard.writeText(text); toast('已复制'); } catch { toast('复制受浏览器限制，可选中正文后按 Ctrl+C。'); } }
 function updateToolbar() {
@@ -203,8 +344,9 @@ function openNew(folder = state.scope.replace(/\/$/, '')) {
   $('#new-dialog').showModal(); $('#new-title').focus();
 }
 async function showCollection(scope) {
-  if (state.dirty && !confirm('当前有未保存的修改。保留草稿并切换目录吗？')) return;
-  storeDraft(); state.load++; state.scope = scope; state.dirty = false; state.editing = false; state.editor?.destroy(); state.editor = null; state.doc = null;
+  if (!confirmLeave()) return;
+  state.load++; state.scope = scope; state.dirty = false; state.editing = false; state.editor?.destroy(); state.editor = null; state.doc = null;
+  state.draft = null; state.review = null;
   document.body.classList.remove('sidebar-open');
   $('#reading-area').hidden = true; $('#edit-toolbar').hidden = true; $('#collection-page').hidden = false; $('#more-open').disabled = true; $('#edit-doc').hidden = true; $('#copy-doc').hidden = true;
   notice(''); await refreshDocuments();
@@ -214,14 +356,19 @@ async function showCollection(scope) {
   $('#collection-new').onclick = () => openNew(); $('#collection-page').querySelectorAll('[data-path]').forEach(button => button.onclick = () => openDocument(button.dataset.path)); paintIcons();
 }
 
-$('#edit-doc').onclick = () => startEditing(); $('#save-doc').onclick = saveDocument;
-$('#cancel-edit').onclick = () => { storeDraft(); state.dirty = false; state.editing = false; openDocument(state.doc.path, { force: true }); };
+$('#edit-doc').onclick = () => startEditing(); $('#save-doc').onclick = () => saveDocument();
+$('#cancel-edit').onclick = () => openDocument(state.doc.path, { force: true });
 $('#source-toggle').onclick = () => {
-  const value = content(); const baseline = state.baseRich; state.source = !state.source;
-  if (state.source) $('#markdown-source').value = value; else { makeEditor(value, true); state.baseRich = baseline; }
-  switchEditUI(true); updateToolbar();
+  const value = editorValue(); state.source = !state.source;
+  state.review = value.review;
+  if (state.source) {
+    state.original = value.content;
+    $('#markdown-source').value = value.content;
+  } else makeEditor(value.content, true);
+  switchEditUI(true); updateToolbar(); storeDraft(value);
+  if (state.review != null) notice('排版可能改变其他原文，保存时请核对差异。');
 };
-$('#markdown-source').oninput = () => { state.dirty = $('#markdown-source').value !== state.doc.content; storeDraft(); saveStatus(); };
+$('#markdown-source').oninput = editorChanged;
 $('#block-type').onchange = event => { if (state.source) return; const chain = state.editor.chain().focus(); event.target.value === 'paragraph' ? chain.setParagraph().run() : chain.toggleHeading({ level: Number(event.target.value) }).run(); };
 document.querySelectorAll('[data-command]').forEach(button => button.onclick = () => {
   if (state.source) return toast('切回排版编辑后可以使用格式工具。');
@@ -235,8 +382,17 @@ $('#new-doc').onclick = () => openNew();
 $('.collections').querySelectorAll('[data-scope]').forEach(button => button.onclick = () => showCollection(button.dataset.scope));
 $('#home').onclick = () => showCollection('');
 $('#new-form').onsubmit = async event => {
-  event.preventDefault(); const button = event.submitter; button.disabled = true;
-  try { const doc = await api('/api/create', { title: $('#new-title').value, folder: $('#new-folder').value }); $('#new-dialog').close(); await refreshDocuments(); await openDocument(doc.path); startEditing(); }
+  event.preventDefault();
+  const dialog = $('#new-dialog');
+  if (!confirmLeave()) { dialog.close(); return; }
+  const button = event.submitter; button.disabled = true;
+  try {
+    const doc = await api('/api/create', { title: $('#new-title').value, folder: $('#new-folder').value });
+    await refreshDocuments();
+    if (!dialog.open) return;
+    dialog.close();
+    if (await openDocument(doc.path, { force: true })) startEditing();
+  }
   catch (error) { $('#new-error').textContent = error.message; } finally { button.disabled = false; }
 };
 document.querySelectorAll('.dialog-close').forEach(button => button.onclick = () => button.closest('dialog').close());
@@ -251,19 +407,51 @@ $('#copy-doc').onclick = async () => {
   try { if (navigator.clipboard.write && window.ClipboardItem) { await navigator.clipboard.write([new ClipboardItem({ 'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([state.doc.content], { type: 'text/plain' }) })]); toast('已复制正文，可手动粘贴到飞书'); } else await copyText(state.doc.content); } catch { await copyText(state.doc.content); }
 };
 $('#copy-draft').onclick = () => copyText($('#my-draft').value);
-$('#history-open').onclick = async () => {
-  $('#more-menu').hidden = true; $('#history-dialog').showModal(); $('#revision-panel').hidden = true;
+let historyRequest = 0;
+async function previewRevision(revision) {
+  const request = ++historyRequest;
+  const path = state.doc.path;
+  $('#revision-panel').hidden = false;
+  $('#revision-title').textContent = '正在读取历史版本…';
+  $('#revision-content').textContent = '';
+  $('#restore-version').hidden = true;
   try {
-    state.history = (await api('/api/history?path=' + encodeURIComponent(state.doc.path))).versions;
+    const value = await api('/api/revision?path=' + encodeURIComponent(path) + '&revision=' + revision);
+    if (request !== historyRequest || state.doc?.path !== path) return;
+    $('#revision-content').textContent = value.content;
+    $('#revision-title').textContent = '版本预览';
+    $('#restore-version').dataset.revision = revision;
+    $('#restore-version').hidden = false;
+  } catch (error) {
+    if (request === historyRequest) $('#revision-title').textContent = error.message;
+  }
+}
+$('#history-open').onclick = async () => {
+  const request = ++historyRequest;
+  $('#more-menu').hidden = true; $('#history-dialog').showModal(); $('#revision-panel').hidden = true;
+  $('#history-items').textContent = '正在读取修改历史…';
+  try {
+    const result = await api('/api/history?path=' + encodeURIComponent(state.doc.path));
+    if (request !== historyRequest) return;
+    state.history = result.versions;
     $('#history-items').innerHTML = state.history.map(v => `<button data-revision="${v.id}">${icon('history')}<span>${time(v.modified)}<small>${v.size.toLocaleString()} 字节</small></span>${icon('chevron-right')}</button>`).join('') || '<div class="empty-history">还没有保存前的历史版本。<br>首次修改并保存后，原文会留在这里。</div>';
-    $('#history-items').querySelectorAll('[data-revision]').forEach(button => button.onclick = async () => { const value = await api('/api/revision?path=' + encodeURIComponent(state.doc.path) + '&revision=' + button.dataset.revision); $('#revision-content').textContent = value.content; $('#revision-title').textContent = '版本预览'; $('#revision-panel').hidden = false; $('#restore-version').dataset.revision = button.dataset.revision; }); paintIcons();
-  } catch (error) { $('#history-items').textContent = error.message; }
+    $('#history-items').querySelectorAll('[data-revision]').forEach(button => button.onclick = () => previewRevision(button.dataset.revision));
+    paintIcons();
+  } catch (error) { if (request === historyRequest) $('#history-items').textContent = error.message; }
 };
 $('#restore-version').onclick = async event => {
   if (!confirm('恢复后当前内容也会保留一份历史，确认恢复此版本吗？')) return;
-  event.currentTarget.disabled = true;
-  try { const doc = await api('/api/restore', { path: state.doc.path, version: state.doc.version, revision: event.currentTarget.dataset.revision }); $('#history-dialog').close(); await refreshDocuments(); await openDocument(doc.path, { force: true }); toast('已恢复，恢复前的内容也已留存'); }
-  catch (error) { toast(error.message); } finally { event.currentTarget.disabled = false; }
+  const button = event.currentTarget, view = state.load;
+  button.disabled = true;
+  try {
+    const doc = await api('/api/restore', { path: state.doc.path, version: state.doc.version, revision: button.dataset.revision });
+    $('#history-dialog').close();
+    if (state.load === view && !state.editing) await openDocument(doc.path, { force: true, saved: doc });
+    toast('已恢复，恢复前的内容也已留存');
+    await refreshDocuments().catch(() => toast('历史版本已恢复，目录暂时无法刷新。'));
+  } catch (error) {
+    $('#revision-title').textContent = error.message;
+  } finally { button.disabled = false; }
 };
 $('#search-open').onclick = () => { $('#search-dialog').showModal(); $('#search-input').focus(); };
 let searchTimer, searchSequence = 0;

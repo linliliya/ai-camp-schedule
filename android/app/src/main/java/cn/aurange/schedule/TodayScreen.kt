@@ -32,15 +32,22 @@ import java.util.Locale
     val filter = TaskFilter.valueOf(filterName)
     val date = LocalDate.parse(selectedDate)
     val snapshot = state.displaySnapshot
-    val tasks = remember(snapshot, date) { engine.today(snapshot, date) }
+    val tasks = remember(snapshot, state.snapshot, state.pendingCompletions, date) {
+        engine.today(snapshot, date).filter { !it.template.follow || state.ready(it) }
+    }
     // Only grouping/removal waits for the animation; display status responds on tap.
     val presentation = rememberCompletionPresentation(snapshot)
-    val shownTasks = remember(presentation, date) { engine.today(presentation, date) }
+    val shownTasks = remember(presentation, state.snapshot, state.pendingCompletions, date) {
+        engine.today(presentation, date).filter { !it.template.follow || state.ready(it) }
+    }
     val completedIds = remember(snapshot) { snapshot.tasks.filterValues { it.completed }.keys }
     val groupedCompletedIds = remember(presentation) { presentation.tasks.filterValues { it.completed }.keys }
     val completed = tasks.count { it.id in completedIds }
-    val groups = remember(shownTasks, date, groupedCompletedIds, filter) { taskGroups(shownTasks, date, groupedCompletedIds, filter) }
-    val canEdit = state.online && !state.demo && !state.busy
+    val groups = remember(shownTasks, presentation, date, groupedCompletedIds, filter) {
+        val today = taskGroups(shownTasks, date, groupedCompletedIds, filter)
+        val history = if (filter == TaskFilter.COMPLETED) engine.completedFollowUps(presentation, through = date) else emptyList()
+        if (history.isEmpty()) today else today + TaskGroup(TaskBucket.FOLLOW_HISTORY, history)
+    }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = floatingContentBottom()),
         verticalArrangement = Arrangement.spacedBy(0.dp)) {
@@ -93,7 +100,7 @@ import java.util.Locale
         }
         for (group in groups) {
             item(key = "group-${group.bucket.name}") {
-                val accent = when (group.bucket) { TaskBucket.OVERDUE -> Amber; TaskBucket.FOLLOW -> phaseColor("prep"); TaskBucket.COMPLETED -> Sage; else -> Muted }
+                val accent = when (group.bucket) { TaskBucket.OVERDUE -> Amber; TaskBucket.FOLLOW -> phaseColor("prep"); TaskBucket.COMPLETED, TaskBucket.FOLLOW_HISTORY -> Sage; else -> Muted }
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp, start = 3.dp, end = 3.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(group.bucket.label, fontSize = 13.sp, color = accent, fontWeight = FontWeight.Medium)
@@ -103,7 +110,7 @@ import java.util.Locale
             itemsIndexed(group.tasks, key = { _, task -> task.id }) { index, task ->
                 Box(Modifier.animateItem(fadeInSpec = tween(160), fadeOutSpec = tween(160),
                     placementSpec = spring(dampingRatio = .85f, stiffness = 500f))) {
-                    TaskCard(task, task.id in completedIds, canEdit && task.id !in state.pendingCompletions,
+                    TaskCard(task.forCard(state, group.bucket == TaskBucket.FOLLOW_HISTORY), task.id in completedIds, state.canToggle(task),
                         isOverdue(task, date), { onTask(task) }, { onComplete(task) }, saving = task.id in state.pendingCompletions,
                         firstInGroup = index == 0, lastInGroup = index == group.tasks.lastIndex)
                 }

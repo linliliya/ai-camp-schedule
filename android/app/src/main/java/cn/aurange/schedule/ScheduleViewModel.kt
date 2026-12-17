@@ -26,6 +26,17 @@ data class AppState(
 ) {
     val displaySnapshot: Snapshot get() = if (pendingCompletions.isEmpty()) snapshot else snapshot.copy(
         tasks = snapshot.tasks + pendingCompletions.mapValues { (id, completed) -> TaskState(completed, snapshot.tasks[id]?.version ?: 0) })
+
+    // A pending save can still roll back. Wait for the confirmed prerequisite before acting.
+    fun blockedBy(task: TaskOccurrence): TaskPrerequisite? = task.blockedBy(snapshot, pendingCompletions.keys)
+    fun ready(task: TaskOccurrence): Boolean = blockedBy(task) == null
+    // Viewing a future calendar day must not dismiss Thursday's follow-up early.
+    // Prerequisite readiness stays separate so the operator can schedule a reminder.
+    fun awaitingPrizeMessageDate(task: TaskOccurrence): Boolean =
+        task.template.originalTitle == "closing-top5-confirm" && today < task.date
+    fun canToggle(task: TaskOccurrence): Boolean =
+        online && !demo && !busy && task.id !in pendingCompletions &&
+            (snapshot.tasks[task.id]?.completed == true || (ready(task) && !awaitingPrizeMessageDate(task)))
 }
 
 class ScheduleViewModel @JvmOverloads constructor(application: Application,
@@ -61,8 +72,9 @@ class ScheduleViewModel @JvmOverloads constructor(application: Application,
 
     init {
         val session = repo.store.session()
-        mutableState.value = AppState(repo.store.snapshot(), session?.email.orEmpty(), session != null,
-            settings = repo.store.settings(), custom = repo.store.custom())
+        val snapshot = repo.store.snapshot()
+        mutableState.value = AppState(snapshot, session?.email.orEmpty(), session != null,
+            settings = repo.store.settings(), custom = repo.store.custom(snapshot))
         if (repo.store.demo() && session == null) demo() else if (session != null) refresh()
         viewModelScope.launch {
             while (true) {
@@ -80,14 +92,15 @@ class ScheduleViewModel @JvmOverloads constructor(application: Application,
                 val snapshot = block()
                 val session = repo.store.session()
                 mutableState.value = mutableState.value.copy(snapshot = snapshot, loggedIn = session != null,
-                    email = session?.email.orEmpty(), online = true, demo = false, custom = repo.store.custom())
+                    email = session?.email.orEmpty(), online = true, demo = false, custom = repo.store.custom(snapshot))
                 onSuccess(snapshot)
                 if (backgroundSyncEnabled) SyncWorker.enable(getApplication())
             } catch (error: Exception) {
                 if (error is kotlinx.coroutines.CancellationException) throw error
                 val session = repo.store.session()
-                mutableState.value = mutableState.value.copy(snapshot = repo.store.snapshot(), loggedIn = session != null,
-                    email = session?.email.orEmpty(), online = false, message = friendlyError(error), custom = repo.store.custom())
+                val cached = repo.store.snapshot()
+                mutableState.value = mutableState.value.copy(snapshot = cached, loggedIn = session != null,
+                    email = session?.email.orEmpty(), online = false, message = friendlyError(error), custom = repo.store.custom(cached))
                 onFailure(error)
             } finally {
                 mutableState.value = mutableState.value.copy(busy = false)
@@ -123,7 +136,7 @@ class ScheduleViewModel @JvmOverloads constructor(application: Application,
     }
     fun complete(task: TaskOccurrence) {
         val state = mutableState.value
-        if (!state.online || state.demo || state.busy || task.id in state.pendingCompletions) return
+        if (!state.canToggle(task)) return
         val completed = !engine.complete(state.displaySnapshot, task)
         val version = state.snapshot.tasks[task.id]?.version ?: 0
         val generation = accountGeneration
@@ -185,14 +198,24 @@ class ScheduleViewModel @JvmOverloads constructor(application: Application,
         mutableState.value = mutableState.value.copy(settings = value)
         viewModelScope.launch(Dispatchers.IO) { ReminderScheduler(getApplication()).rebuild() }
     }
-    fun custom(taskId: String, at: Long?) {
-        if (mutableState.value.demo) { message("演示模式不保存任务提醒；登录后可设置。"); return }
+    fun custom(taskId: String, at: Long?, expectedDate: LocalDate? = null) {
+        val state = mutableState.value
+        if (state.demo) { message("演示模式不保存任务提醒，登录后可设置。"); return }
+        if (!state.loggedIn) return
+        val date = expectedDate ?: engine.allTasks(state.snapshot).firstOrNull { it.id == taskId }?.date ?: return
+        val generation = accountGeneration
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                repo.store.custom(taskId, at)
+            val (saved, current) = withContext(Dispatchers.IO) {
+                val saved = repo.store.custom(taskId, at, date)
                 updateReminders()
+                saved to repo.store.custom()
             }
-            mutableState.value = mutableState.value.copy(custom = repo.store.custom(), message = if (at == null) "已取消本机提醒。" else "已设置本机提醒。")
+            if (generation != accountGeneration) return@launch
+            mutableState.value = mutableState.value.copy(custom = current, message = when {
+                !saved -> "提醒未保存，请刷新并核对任务日期后重试。"
+                at == null -> "已取消本机提醒。"
+                else -> "已设置本机提醒。任务改期后将恢复默认提醒。"
+            })
         }
     }
     fun message(value: String) { mutableState.value = mutableState.value.copy(message = value) }

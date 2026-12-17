@@ -24,7 +24,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
-private data class LibraryPrompt(val id: String, val title: String, val label: String, val body: String)
+// Keep the original Markdown for display and copying. Only the search index is normalized.
+private val weekToken = Regex("""第[\s\p{Z}]*0*([0-9]+)[\s\p{Z}]*周""")
+private fun promptSearchText(text: String) =
+    weekToken.replace(text.lowercase()) { "第${it.groupValues[1]}周" }
+
+internal data class LibraryPrompt(val id: String, val title: String, val label: String, val body: String) {
+    val week = promptSearchText(label.trim())
+    private val subject = promptSearchText(title)
+    private val content = promptSearchText(body)
+
+    fun matches(term: String) = term in week || term in subject || term in content
+}
+
+internal fun searchPrompts(rows: List<LibraryPrompt>, query: String): List<LibraryPrompt> {
+    val term = promptSearchText(query.trim())
+    if (term.isEmpty()) return rows
+    return rows.filter { it.matches(term) }.sortedByDescending { it.week == term }
+}
 
 @Composable
 fun PromptLibraryDialog(onDismiss: () -> Unit) {
@@ -33,6 +50,7 @@ fun PromptLibraryDialog(onDismiss: () -> Unit) {
     LaunchedEffect(context) {
         state = withContext(Dispatchers.IO) {
             runCatching {
+                if (!BuildConfig.INCLUDE_PERSONAL_PROMPTS) return@runCatching emptyList()
                 val data = context.assets.open("prompt-library.json").bufferedReader().use { JSONArray(it.readText()) }
                 List(data.length()) { index ->
                     val row = data.getJSONObject(index)
@@ -76,12 +94,11 @@ fun PromptLibraryDialog(onDismiss: () -> Unit) {
                     OutlinedTextField(query, { query = it }, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                         label = { Text("搜索提示词") }, placeholder = { Text("课程主题、周次或正文") }, singleLine = true)
                     val term = query.trim()
-                    val matches = remember(rows, term) {
-                        rows.filter { it.title.contains(term, true) || it.label.contains(term, true) || it.body.contains(term, true) }
-                    }
+                    val matches = remember(rows, term) { searchPrompts(rows, term) }
                     LaunchedEffect(term) { if (matches.isNotEmpty()) listState.scrollToItem(0) }
                     if (matches.isEmpty()) {
                         Text(when {
+                            !BuildConfig.INCLUDE_PERSONAL_PROMPTS -> "此安装包未包含个人批改提示词。"
                             state == null -> "正在读取提示词…"
                             state?.isFailure == true -> "当前安装包未载入提示词。"
                             rows.isEmpty() -> "提示词库暂无内容。"

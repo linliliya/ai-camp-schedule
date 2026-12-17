@@ -64,7 +64,7 @@ internal val campDateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("yy
                 style = MaterialTheme.typography.bodySmall, color = Muted)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("考试周", style = MaterialTheme.typography.titleMedium)
-                Text("按工信部确认的周次选择，报名、认证和考试提醒会随之调整。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                Text("选择课程备考和随堂练习所在周。已指定日期的报名、交件和查询提醒按本批通知执行。", style = MaterialTheme.typography.bodySmall, color = Muted)
                 Box {
                     OutlinedButton(onClick = { examMenuOpen = true }, enabled = !state.busy) { Text("第${examWeek}周 ▾") }
                     DropdownMenu(expanded = examMenuOpen, onDismissRequest = { examMenuOpen = false },

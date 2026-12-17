@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from codecs import BOM_UTF8
 import hashlib
 import json
 import mimetypes
@@ -32,6 +33,7 @@ class Store:
         self.root.mkdir(parents=True, exist_ok=True)
         self.state.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._index = {}
 
     def path(self, relative: str, *, markdown=True):
         if not isinstance(relative, str) or not relative or '\x00' in relative:
@@ -49,43 +51,63 @@ class Store:
     def version(raw: bytes):
         return hashlib.sha256(raw).hexdigest()
 
-    def document(self, relative):
+    @staticmethod
+    def _signature(stat):
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def document(self, relative, *, indexed=False):
         with self.lock:
             path = self.path(relative)
             if not path.is_file():
                 raise StoreError('文档不存在，可能已被移动。', 404)
+            # Only directory and search requests may use cached text. Opening and
+            # saving a document always read the current bytes, including its BOM.
+            signature = self._signature(path.stat())
+            cached = self._index.get(relative)
+            if indexed and cached and cached[0] == signature:
+                return cached[1].copy()
             raw = path.read_bytes()
             content = raw.decode('utf-8-sig')
             heading = re.search(r'^#\s+(.+)', content, re.M)
-            return dict(path=path.relative_to(self.root).as_posix(),
-                        title=heading.group(1).strip() if heading else path.stem,
-                        content=content, version=self.version(raw),
-                        modified=path.stat().st_mtime, size=len(content))
+            stat = path.stat()
+            doc = dict(path=path.relative_to(self.root).as_posix(),
+                       title=heading.group(1).strip() if heading else path.stem,
+                       content=content, version=self.version(raw),
+                       modified=stat.st_mtime, size=len(content))
+            if self._signature(stat) == signature and len(raw) <= MAX_DOCUMENT:
+                self._index[relative] = signature, doc.copy()
+            else:
+                self._index.pop(relative, None)
+            return doc
 
-    def documents(self):
-        docs = []
+    def _scan(self):
+        seen = set()
         for path in sorted(self.root.rglob('*.md')):
+            relative = path.relative_to(self.root).as_posix()
             try:
-                doc = self.document(path.relative_to(self.root).as_posix())
-                docs.append({k: v for k, v in doc.items() if k != 'content'})
+                doc = self.document(relative, indexed=True)
             except (StoreError, UnicodeError, FileNotFoundError):
                 continue
-        return docs
+            seen.add(relative)
+            yield doc
+        with self.lock:
+            for stale in self._index.keys() - seen:
+                del self._index[stale]
+
+    def documents(self):
+        return [{k: v for k, v in doc.items() if k != 'content'} for doc in self._scan()]
 
     def search(self, query):
         terms = query.casefold().split()
         if not terms:
             return []
         results = []
-        for item in self.documents():
-            try:
-                doc = self.document(item['path'])
-            except StoreError:
-                continue
-            haystack = (doc['title'] + '\n' + doc['content']).casefold()
+        for item in self._scan():
+            content = item.pop('content')
+            haystack = (item['title'] + '\n' + content).casefold()
             if not all(term in haystack for term in terms):
                 continue
-            lines = doc['content'].splitlines()
+            lines = content.splitlines()
             hits = []
             for line_no, line in enumerate(lines, 1):
                 lower = line.casefold()
@@ -95,7 +117,7 @@ class Store:
                     hits.append(dict(line=line_no, text=line[start:start + 190].strip()))
                 if len(hits) == 3:
                     break
-            results.append(dict(**item, hits=hits, score=sum(doc['title'].casefold().count(t) * 10 + haystack.count(t) for t in terms)))
+            results.append(dict(**item, hits=hits, score=sum(item['title'].casefold().count(t) * 10 + haystack.count(t) for t in terms)))
         return sorted(results, key=lambda item: (-item['score'], item['title']))[:50]
 
     def history_dir(self, relative):
@@ -109,7 +131,7 @@ class Store:
         return key
 
     @staticmethod
-    def atomic(path: Path, raw: bytes):
+    def atomic(path: Path, raw: bytes, *, create=False, before_replace=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary = tempfile.mkstemp(prefix='.sop-write-', dir=path.parent)
         try:
@@ -117,7 +139,19 @@ class Store:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            if create:
+                # Never replace a name that appeared during staging.
+                try:
+                    if os.name == 'nt':
+                        os.rename(temporary, path)
+                    else:
+                        os.link(temporary, path)
+                except FileExistsError as error:
+                    raise StoreError('已有同名文档，请换一个标题。', 409) from error
+            else:
+                if before_replace:
+                    before_replace()
+                os.replace(temporary, path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -125,9 +159,9 @@ class Store:
     def save(self, relative, content, expected, *, create=False):
         if not isinstance(content, str) or len(content.encode('utf-8')) > MAX_DOCUMENT:
             raise StoreError('文档过大或内容无效。')
-        return self.save_bytes(relative, content.encode('utf-8'), expected, create=create)
+        return self.save_bytes(relative, content.encode('utf-8'), expected, create=create, preserve_bom=True)
 
-    def save_bytes(self, relative, encoded, expected, *, create=False):
+    def save_bytes(self, relative, encoded, expected, *, create=False, preserve_bom=False):
         with self.lock:
             path = self.path(relative)
             exists = path.is_file()
@@ -139,14 +173,21 @@ class Store:
             if exists and self.version(raw) != expected:
                 raise StoreError('文件已被其他窗口或 AI 修改。你的草稿已保留，请先核对最新版本。', 409,
                                  current=self.document(relative))
+            if preserve_bom and raw.startswith(BOM_UTF8) and not encoded.startswith(BOM_UTF8):
+                encoded = BOM_UTF8 + encoded
             if exists and raw == encoded:
                 return self.document(relative)
             if exists:
                 self.backup(relative, raw)
-                # Detect external writers during history creation as well.
+
+            def verify_current():
+                # Check after fsync, immediately before replacing the file.
+                if not path.is_file():
+                    raise StoreError('文档已不存在，草稿仍保留在当前页面。', 409)
                 if path.read_bytes() != raw:
                     raise StoreError('文件刚刚被外部修改，请先重新加载。', 409, current=self.document(relative))
-            self.atomic(path, encoded)
+
+            self.atomic(path, encoded, create=create, before_replace=verify_current)
             return self.document(relative)
 
     def create(self, title, folder=''):

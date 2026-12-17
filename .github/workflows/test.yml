@@ -8,11 +8,58 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            local-sop/package-lock.json
       - run: npm ci
+      - run: npm --prefix local-sop ci
+      - run: node scripts/export-android-data.js --check
       - run: npm test
+      - run: node scripts/build-issue-editor.mjs
+      - run: LOCAL_SOP_CHROME="$(command -v google-chrome)" node scripts/verify-web-rich.cjs
+      - run: LOCAL_SOP_CHROME="$(command -v google-chrome)" node scripts/verify-mobile.cjs
+
+  knowledge-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: local-sop/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: npm --prefix local-sop ci
+      - run: npm --prefix local-sop run build
+      - run: python -B -X utf8 -m unittest discover -s local-sop/tests -p 'test_*.py'
+      - run: LOCAL_SOP_CHROME="$(command -v google-chrome)" npm --prefix local-sop test
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash android/gradlew -p android --no-daemon :app:testDebugUnitTest :app:lintDebug

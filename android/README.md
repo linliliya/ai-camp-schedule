@@ -1,5 +1,38 @@
 # 营期日程 · 安卓原生版
 
+## 安装 1.12.0 公开版
+
+[下载签名 APK](releases/1.12.0/camp-schedule-1.12.0-public.apk) · [SHA-256 校验文件](releases/1.12.0/SHA256SUMS.txt)
+
+支持 Android 8.0 及以上。包名为 `cn.aurange.schedule`，版本号为 `1.12.0`，版本代码为 `25`。已安装同签名 1.11.2 的设备可直接覆盖升级，无需先卸载。打开应用后在「设置」页核对版本。
+
+**公开版不含个人批改提示词。** 它和个人版共用包名与签名，覆盖安装后使用新包内的资源。需要本机提示词库的同学请保留个人版。公开版含本期排期和话术，可通过「先看看应用」浏览示例，团队数据需登录后查看。
+
+在仓库根目录用 PowerShell 核对下载文件时，将 `$dir` 指向同时存放 APK 和校验文件的目录。
+
+```powershell
+$dir = 'android/releases/1.12.0'
+$name = 'camp-schedule-1.12.0-public.apk'
+$hash = (Get-FileHash -LiteralPath (Join-Path $dir $name) -Algorithm SHA256 -ErrorAction Stop).Hash
+if ((Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS.txt') -Raw -ErrorAction Stop).Trim() -ne "$hash  $name") {
+    throw '公开版 APK 校验失败'
+}
+```
+
+## 当前源码与资源
+
+话术资源 `2026-12-17.1` 共 62 条，各期按实际任务显示。2026 年 12 月的 IITC 报名由第四期主报、第三期补报，学员 12 月 20 日 23:59 交件截止，合作单位 21 日 12:00 前合并报送，25 日开放查询。考务日期独立于教学考试周。考生无需自行实名认证，报名与查询入口在使用时分别补齐。
+
+考试周只提醒随堂练习，保留上周作业批改。毕业作品始终交两处，第 12 周周日 24:00 截止作业页，第 13 周周三 23:59 截止小队毕业问卷。第 13 周周三晚上前改完第 12 周作业，确认作业和精选都已计分，再统计最终成长值并在周三收齐 Top 5 地址，周四逐一私信。
+
+在任务话术中可临时填写链接后预览，退出或改期会清空输入。周六 14:00 后作业提醒不再催填答疑问卷。获奖私信可提前看，实际到结营周周四且本期前三步都完成后，才能勾选完成。在未来日历里查看不会提早解锁，已勾选项仍可撤销。
+
+开营直播按所填日期，分组与兑换码按实际日期倒推。彩排周五开始提醒，周日才标逾期。定时提醒按北京时间计算，文字形式的时间进入每日汇总。任务因改期换日，原先自定的单次时间恢复默认，请在任务详情重新核对。误勾结营后回访时可在该营期已完成跟进中取消。
+
+常规周的三项群分享沿用网页的任务标识。同步的是任务和进度，选稿设置仍在网页办理。源文件和导出资源更新后，已安装版本需重新构建并安装才会采用新规则。
+
+## 历史版本
+
 1.10.0 可在「添加营期」或「编辑营期」设置考试周。第1周课程提前开放，考前提醒下一周课程，考试周发备考话术，之后恢复同周课程。团队同步需要先在 Supabase 应用项目的 `setup.sql`。
 
 1.9.1 将三项结营后回访合入首页的「持续跟进」，到期后出现，勾选完成后移出待办。
@@ -34,7 +67,20 @@
 
 ## 安装到小米手机
 
-1.7.0 保留第 3、11 周周三的「发布老带新话术」，不设置具体时刻，进入每日汇总；第 12 周仍保留周日结营直播后的原提醒。延续 1.5.1 已确认的 AI 编程批改文档入口。将 `artifacts/android/camp-schedule-1.7.0.apk` 发到手机，点击安装；如系统提示，允许当前文件管理器安装应用。安装后用网站相同的邮箱与密码登录。也可以点击「先看看应用」浏览明确标记的只读示例，示例不会写入团队数据库。
+**个人安装包仅供本人使用。** 默认构建会带上本机已导入的批改提示词，演示模式也能查看和复制。现有安装包只包含打包时的资料，更新排期规则或提示词后需重新构建。
+
+在仓库根目录运行以下 PowerShell 命令，读取最近一次个人构建写入的清单并核对 APK。若有多个版本，请以清单所列文件为准。
+
+```powershell
+$record = (Get-Content -Raw -LiteralPath 'artifacts/android/SHA256SUMS.txt').Trim()
+if ($record -notmatch '^([0-9a-f]{64})  (camp-schedule-[\w.-]+\.apk)$') { throw '请核对个人安装包清单' }
+$expected = $Matches[1]
+$apk = Join-Path 'artifacts/android' $Matches[2]
+if ((Get-FileHash -LiteralPath $apk -Algorithm SHA256 -ErrorAction Stop).Hash -ne $expected) { throw '安装包校验失败' }
+Get-Item -LiteralPath $apk
+```
+
+将校验通过的 APK 传到自己的手机并点击安装。如系统提示，允许当前文件管理器安装应用。安装后用网站相同的邮箱与密码登录，或点击「先看看应用」浏览只读示例。个人安装包内的提示词库可按主题、正文或周次查找，输入“第1周”“第01周”“第 1 周”均优先显示对应周次，复制保留 Markdown 原文。
 
 在「设置」中开启通知和精准提醒，发送一条测试通知。小米手机在自启动管理中开启「营期日程」，并根据实际需要将应用省电策略设为「无限制」。系统入口因 MIUI / HyperOS 版本而异，应用内提供设置入口和手工路径。
 
@@ -46,22 +92,46 @@
 
 ## 构建
 
-需要 Node.js 24+、JDK 17 或 21、Android SDK Platform 35。设置 `JAVA_HOME` 和 `ANDROID_HOME`；Gradle Wrapper 会下载 Gradle 8.11.1。
+需要 Node.js 24+、JDK 17 或 21、Android SDK Platform 35。设置 `JAVA_HOME` 和 `ANDROID_HOME`。Gradle Wrapper 首次运行会下载 Gradle 8.11.1。以下命令从仓库根目录运行。
+
+### 个人签名版
 
 ```powershell
-npm ci
+npm.cmd ci
 .\android\build.ps1
 ```
 
 脚本导出最新 `data.js` / `config.js`，运行网站测试、安卓单元测试与 lint，构建启用 R8 优化的 release APK 并生成 SHA-256。首次在本机生成个人安装签名，后续重复使用；密钥和凭据位于 `%USERPROFILE%\.android\camp-schedule-signing\`，引用配置位于被 Git 忽略的 `android/signing.properties`。请妥善备份整个签名目录，后续覆盖更新必须使用相同签名。凭据不可提交仓库或发送给其他人。
 
-其他系统也可配置相同内容的 `android/signing.properties` 后运行 `./gradlew -p android testDebugUnitTest lintDebug assembleRelease`。Properties 文件含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 四项。未配置签名时，使用 `assembleDebug` 构建调试版，不能覆盖已安装的 release 版。
+其他系统可配置相同内容的 `android/signing.properties` 后运行 `./android/gradlew -p android testDebugUnitTest lintDebug assembleRelease`。Properties 文件含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 四项。直接调用 Gradle 时，默认 APK 在 `android/app/build/outputs/apk/` 下，个人版清单只由 `build.ps1` 更新。
+
+### 调试版
+
+未配置个人签名时可用以下命令本机调试。调试版签名不同，无法覆盖已安装的 release 版。
 
 ```powershell
 node scripts/export-android-data.js --check
 .\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug
-adb install -r artifacts/android/camp-schedule-1.7.0.apk
+if ($LASTEXITCODE -ne 0) { throw '调试版构建失败' }
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+### 排除个人批改提示词
+
+需要交给他人核对时，使用单次构建参数 `-PpromptLibrary=omit`。这个参数会排除 `.prompt-library/assets`，并将输出放进单独的 `build/without-prompts` 目录。不要选用个人安装包目录中的文件。打开提示词库只会显示本包未包含个人批改提示词，登录后也不会自动下载原文。
+
+```powershell
+node scripts/export-android-data.js --check
+if ($LASTEXITCODE -ne 0) { throw '请先更新排期资源' }
+.\android\gradlew.bat -p android -PpromptLibrary=omit :app:assembleDebug
+if ($LASTEXITCODE -ne 0) { throw '排除个人提示词的构建失败' }
+$file = (Resolve-Path -LiteralPath 'android/app/build/without-prompts/outputs/apk/debug/app-debug.apk' -ErrorAction Stop).Path
+.\android\gradlew.bat -p android :app:verifyPromptFreeApk "-PapkFile=$file"
+if ($LASTEXITCODE -ne 0) { throw '请核对选中的安装包及提示词资源' }
+Get-FileHash -LiteralPath $file -Algorithm SHA256
+```
+
+对已配置签名的构建，将上面的 `:app:assembleDebug` 和 `debug/app-debug.apk` 一并换成 `:app:assembleRelease` 和 `release/app-release.apk`。校验任务只检查指定文件，确认包内含应用清单、排期和话术，且未出现 `prompt-library.json` 或 `.prompt-library` 路径。排期、话术和链接仍会打包，交付前另行确认这些资料的使用范围。应用 ID 与签名规则保持原样。
 
 修改 SOP 后需要重新打包 APK；营期开营日期、休息周和完成状态通过现有云端同步，无需重新打包。应用不包含 service role key，不需要新增后台服务或推送平台。
 

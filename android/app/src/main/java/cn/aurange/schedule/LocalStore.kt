@@ -9,6 +9,7 @@ import android.util.Base64
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
+import java.time.LocalDate
 import java.time.LocalTime
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -17,7 +18,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 // Durable session/alarm writes happen on IO workers and must finish before the receiver exits.
 @SuppressLint("ApplySharedPref")
-class LocalStore(context: Context) {
+class LocalStore(context: Context, private val engine: ScheduleEngine = loadScheduleEngine(context)) {
     companion object {
         // AtomicFile does not lock readers against writers. All stores for this process share the same cache path.
         private val snapshotLock = Any()
@@ -60,14 +61,21 @@ class LocalStore(context: Context) {
         }.getOrDefault(Snapshot())
     }
 
-    @Synchronized fun snapshot(snapshot: Snapshot) = synchronized(snapshotLock) {
+    @Synchronized fun snapshot(snapshot: Snapshot): Unit = synchronized(snapshotLock) {
+        val saved = overrides()
+        // Older installs have absolute times only. Bind them to the cached schedule before replacing it.
+        val anchored = if (saved.times.keys.all { it in saved.taskDays }) saved
+            else saved.forSnapshot(engine, this.snapshot()).also { saveOverrides(it) }
         val stream = cache.startWrite()
         try { stream.write(NativeJson.snapshot(snapshot).toByteArray(Charsets.UTF_8)); cache.finishWrite(stream) }
         catch (e: Exception) { cache.failWrite(stream); throw e }
+        val active = anchored.forSnapshot(engine, snapshot)
+        if (active != anchored) saveOverrides(active)
     }
 
     @Synchronized fun clearAccount() = synchronized(snapshotLock) {
-        prefs.edit().remove("session").remove("custom").remove("delivered").remove("batch").putBoolean("demo", false).commit()
+        prefs.edit().remove("session").remove("custom").remove("customDays").remove("delivered")
+            .remove("skipped").remove("batch").putBoolean("demo", false).commit()
         cache.delete()
     }
     fun demo(): Boolean = prefs.getBoolean("demo", false)
@@ -80,23 +88,40 @@ class LocalStore(context: Context) {
         prefs.edit().putBoolean("enabled", value.enabled).putString("summary", value.summaryTime.toString())
             .putInt("lead", value.leadMinutes).apply()
     }
-    @Synchronized fun custom(): Map<String, Long> = runCatching {
-        val json = JSONObject(prefs.getString("custom", "{}")!!)
+    private fun readTimes(key: String): Map<String, Long> = runCatching {
+        val json = JSONObject(prefs.getString(key, "{}")!!)
         json.keys().asSequence().associateWith { json.getLong(it) }
     }.getOrDefault(emptyMap())
-    @Synchronized fun custom(taskId: String, at: Long?) {
-        val map = custom().toMutableMap()
-        if (at == null) map.remove(taskId) else map[taskId] = at
-        prefs.edit().putString("custom", JSONObject(map as Map<*, *>).toString()).commit()
+    private fun overrides() = ReminderOverrides(readTimes("custom"), readTimes("customDays"))
+    private fun saveOverrides(value: ReminderOverrides): Boolean =
+        prefs.edit().putString("custom", JSONObject(value.times as Map<*, *>).toString())
+            .putString("customDays", JSONObject(value.taskDays as Map<*, *>).toString()).commit()
+    @Synchronized fun custom(snapshot: Snapshot? = null): Map<String, Long> {
+        val saved = overrides()
+        return if (saved.times.isEmpty()) emptyMap() else saved.forSnapshot(engine, snapshot ?: this.snapshot()).times
     }
-    @Synchronized fun delivered(): Map<String, Long> = runCatching {
-        val json = JSONObject(prefs.getString("delivered", "{}")!!)
-        json.keys().asSequence().associateWith { json.getLong(it) }
-    }.getOrDefault(emptyMap())
-    @Synchronized fun markDelivered(events: List<ReminderEvent>, now: Long) {
-        val recent = delivered().filterValues { it > now - 14L * 86400_000 }.toMutableMap()
-        events.forEach { recent[it.id] = now }
-        prefs.edit().putString("delivered", JSONObject(recent as Map<*, *>).toString()).commit()
+    @Synchronized fun custom(taskId: String, at: Long?, expectedDate: LocalDate? = null): Boolean = synchronized(snapshotLock) {
+        val old = overrides()
+        val storedDay = old.taskDays[taskId]
+        if (at == null && expectedDate != null && storedDay != null && storedDay != expectedDate.toEpochDay())
+            return@synchronized false
+        val times = if (at == null) old.times - taskId else old.times + (taskId to at)
+        val days = if (expectedDate == null || at == null) old.taskDays - taskId
+            else old.taskDays + (taskId to expectedDate.toEpochDay())
+        val active = ReminderOverrides(times, days).forSnapshot(engine, snapshot())
+        if (at != null && taskId !in active.times) return@synchronized false
+        saveOverrides(active)
+    }
+    @Synchronized fun delivered(): Map<String, Long> = readTimes("delivered")
+    @Synchronized fun processed(): Set<String> = delivered().keys + readTimes("skipped").keys
+    @Synchronized internal fun recordOutcome(outcome: ReminderOutcome, now: Long) {
+        fun update(key: String, events: List<ReminderEvent>): String {
+            val recent = readTimes(key).filterValues { it > now - 14L * 86400_000 }.toMutableMap()
+            events.forEach { recent[it.id] = now }
+            return JSONObject(recent as Map<*, *>).toString()
+        }
+        prefs.edit().putString("delivered", update("delivered", outcome.handled))
+            .putString("skipped", update("skipped", outcome.skipped)).commit()
     }
     @Synchronized fun batch(value: AlarmBatch?) {
         if (value == null) { prefs.edit().remove("batch").commit(); return }

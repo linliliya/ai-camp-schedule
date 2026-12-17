@@ -186,7 +186,7 @@ import kotlinx.coroutines.withContext
             TextButton(onClick = { ExternalLinks.document(context, "https://github.com/new") }, enabled = !state.busy) { Text("没有仓库？去 GitHub 新建私有仓库") }
             OutlinedButton(onClick = model::repositories, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) { Text("刷新可用仓库") }
             state.repositories.forEach { repo ->
-                OutlinedButton(onClick = { model.choose(repo) }, enabled = !state.busy && (state.repo?.id == repo.id || !state.draft.hasContent || state.draft.binding.isEmpty()),
+                OutlinedButton(onClick = { model.choose(repo) }, enabled = !state.busy && !state.historyBusy && state.draft.canUse(state.session, repo),
                     modifier = Modifier.fillMaxWidth()) { Text((if (state.repo?.id == repo.id) "✓ " else "") + repo.fullName, fontSize = 12.sp) }
             }
             Text("只显示自己拥有且已授权的私有仓库。没有找到时，先在 GitHub 给仓库授权，再刷新。", color = Muted, fontSize = 12.sp)

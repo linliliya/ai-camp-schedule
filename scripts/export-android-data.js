@@ -6,7 +6,7 @@ const root = path.resolve(__dirname, '..');
 function exportData() {
   const context = vm.createContext({ window: {} });
   vm.runInContext(fs.readFileSync(path.join(root, 'data.js'), 'utf8') + '\n' +
-    'globalThis.sop = {links:LINKS,prep:SOP_PREP,open:SOP_OPEN,rest:SOP_REST,regular:SOP_REGULAR,extras:SOP_EXTRAS,exam:SOP_EXAM,closing:SOP_CLOSING,tracking:SOP_TRACKING};', context);
+    'globalThis.sop = {links:LINKS,prep:SOP_PREP,open:SOP_OPEN,rest:SOP_REST,regular:SOP_REGULAR,extras:SOP_EXTRAS,exam:SOP_EXAM,examBatches:SOP_EXAM_BATCHES,closing:SOP_CLOSING,tracking:SOP_TRACKING,sharing:sharingTasks};', context);
   vm.runInContext(fs.readFileSync(path.join(root, 'config.js'), 'utf8'), context);
   return JSON.parse(JSON.stringify({ schema: 1, config: context.window.SCHEDULE_CONFIG, ...context.sop }));
 }
